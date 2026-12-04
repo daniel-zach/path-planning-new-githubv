@@ -158,6 +158,20 @@ naboo moo --maps 0-49 --out runs/moo --workers 4 --plots   # ~1.3 s per map
 Writes `runs/moo/NSGA2/map_NN_exec_K.json` (front, routes, hypervolume trace), `summary.csv` and optional PNGs.
 Hypervolume uses the fixed reference point `moo.HV_REF = (200 m, 10)`.
 
+## Baselines: A* and RRT*
+
+`src/naboo/baselines.py` adds two classical references, scored with the same collision predicate and feasibility rule as the GA (`pip install -e ".[baselines]"`).
+
+- **A\*** ([networkx](https://networkx.org)): 8-connected grid (`--resolution`, default 0.25 m) over the inflated no-fly areas; deterministic.
+- **RRT\***: compact numpy implementation (no extra dependency, works on Windows); goal bias 5%, edge length `--rrt-range`, runs until `--checks` motion checks (default 7 500); seed from `protocol.run_seed`.
+
+```bash
+naboo baselines --maps 0-49 --out runs/baselines --workers 4
+naboo compare --baselines runs/baselines --ga runs/default --moo runs/moo --out runs/comparison --plots
+```
+
+`compare` writes `comparison.md/csv` (feasible %, median length of feasible routes, length relative to A*, median time) and, with `--plots`, one route overlay per map. A motion check is cheaper than a GA fitness evaluation, so the RRT* budget is only loosely comparable to the protocol budget.
+
 ## Known limitations
 
 - Not run: the paper's exact protocol (180 s on a Raspberry Pi 3, ~10 h of CPU for the 4 modes), nor a Docker build.

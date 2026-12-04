@@ -134,3 +134,13 @@ class ObstacleField:
         inside = self._points_inside(px, py)
         hits = self._segments_hit(px, py, qx, qy)
         return int(inside.sum() + hits.sum())
+
+    def points_blocked(self, xs, ys):
+        """(S,) bool: point s lies inside any area."""
+        return self._points_inside(np.asarray(xs, dtype=np.float64), np.asarray(ys, dtype=np.float64)).any(axis=1)
+
+    def segments_blocked(self, px, py, qx, qy):
+        """(S,) bool: segment s crosses an area edge or has an endpoint inside an area."""
+        px, py, qx, qy = (np.asarray(a, dtype=np.float64) for a in (px, py, qx, qy))
+        inside = self._points_inside(px, py).any(axis=1) | self._points_inside(qx, qy).any(axis=1)
+        return inside | self._segments_hit(px, py, qx, qy).any(axis=1)

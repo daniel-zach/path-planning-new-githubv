@@ -67,6 +67,29 @@ def _add_moo(sub):
     p.add_argument("--plots", action="store_true", help="save a front + routes figure per run")
 
 
+def _add_baselines(sub):
+    p = sub.add_parser("baselines", help="A* (networkx) and RRT* reference planners")
+    p.add_argument("--algos", nargs="+", default=["astar", "rrtstar"], choices=["astar", "rrtstar"])
+    p.add_argument("--maps", default="0-49")
+    p.add_argument("--execs", default="1")
+    p.add_argument("--resolution", type=float, default=0.25, help="A* grid step (m)")
+    p.add_argument("--checks", type=int, default=protocol.DEFAULT_EVALUATIONS, help="RRT* motion-check budget")
+    p.add_argument("--rrt-range", type=float, default=2.0, help="RRT* max edge length (m)")
+    p.add_argument("--out", default="runs/baselines")
+    p.add_argument("--workers", type=int, default=1)
+    p.add_argument("--no-resume", action="store_true")
+
+
+def _add_compare(sub):
+    p = sub.add_parser("compare", help="table GA vs NSGA-II vs A* vs RRT* from existing run folders")
+    p.add_argument("--baselines", default="runs/baselines")
+    p.add_argument("--ga", default=None, help="folder of `naboo run` (e.g. runs/default)")
+    p.add_argument("--ga-modes", nargs="+", default=["C"], choices=["A", "C", "F"])
+    p.add_argument("--moo", default=None, help="folder of `naboo moo`")
+    p.add_argument("--out", default="runs/comparison")
+    p.add_argument("--plots", action="store_true", help="route overlay PNG per map")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="naboo", description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -74,6 +97,8 @@ def main(argv=None):
     _add_report(sub)
     _add_study(sub)
     _add_moo(sub)
+    _add_baselines(sub)
+    _add_compare(sub)
     sub.add_parser("modes", help="list the parameter sets")
     args = parser.parse_args(argv)
 
@@ -131,6 +156,29 @@ def main(argv=None):
             moo.save_plots(out)
         print(table.describe().loc[["mean", "std", "min", "max"]].round(2).to_string())
         print(f"done={done} skipped(existing)={skipped} in {time.time() - t0:.0f}s -> {out}")
+        return 0
+
+    if args.cmd == "baselines":
+        from naboo import baselines
+
+        specs = [
+            baselines.BaselineSpec(a, m, e, resolution=args.resolution, max_checks=args.checks,
+                                   rrt_range=args.rrt_range)
+            for a in args.algos for m in parse_ranges(args.maps) for e in parse_ranges(args.execs)
+        ]
+        t0 = time.time()
+        done, skipped = baselines.run_batch(specs, Path(args.out), workers=args.workers, resume=not args.no_resume)
+        print(f"done={done} skipped(existing)={skipped} in {time.time() - t0:.0f}s -> {args.out}")
+        return 0
+
+    if args.cmd == "compare":
+        from naboo import baselines
+
+        table = baselines.write_comparison(
+            args.out, baselines_dir=args.baselines, ga_dir=args.ga, ga_modes=tuple(args.ga_modes), moo_dir=args.moo)
+        print((Path(args.out) / "comparison.md").read_text(encoding="utf-8"))
+        if args.plots:
+            baselines.save_route_plots(Path(args.out) / "routes", args.baselines, args.ga, tuple(args.ga_modes), args.moo)
         return 0
 
     if args.cmd == "report":

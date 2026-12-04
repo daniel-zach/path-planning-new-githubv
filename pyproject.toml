@@ -17,8 +17,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "pymoo>=0.6.1"]
+dev = ["pytest>=8", "pymoo>=0.6.1", "networkx>=3.2"]
 moo = ["pymoo>=0.6.1"]
+baselines = ["networkx>=3.2"]
 notebook = ["jupyterlab>=4", "nbclient>=0.10", "ipykernel>=6"]
 
 [project.scripts]
