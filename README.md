@@ -6,7 +6,7 @@ O problema: levar um VANT da origem (0, 0) ao destino (0, -10) desviando de 20 �
 
 ## O que tem aqui
 
-- **GA híbrido** (algoritmo genético + ray casting para checar colisões), reimplementado no pacote `naboo`, com protocolo experimental fixo (`src/naboo/protocol.py`): mesmos mapas, orçamento de 7 500 avaliações e sementes determinísticas.
+- **GA híbrido** (algoritmo genético + ray casting para checar colisões), reimplementado no pacote `naboo`, com protocolo experimental fixo (`src/naboo/protocol.py`): mesmos mapas, orçamento de 7.500 avaliações e sementes determinísticas.
 - **Melhorias e estudos do GA**: tratamento de restrição por regras (viável sempre vence inviável), diversidade por crowding, ablação de operadores e tamanho de população.
 - **NSGA-II** (pymoo) otimizando comprimento × risco de colisão (chance constraint).
 - **Baselines**: A\* em grade e RRT\*, avaliados com o mesmo critério de viabilidade.
@@ -28,7 +28,7 @@ naboo compare --baselines runs/baselines --ga runs/default --moo runs/moo --out 
 
 ## Principais resultados
 
-**Reprodução do artigo** (% de mapas com rota viável, 7 500 avaliações):
+**Reprodução do artigo** (% de mapas com rota viável, 7.500 avaliações):
 
 | Modo | Artigo | Aqui |
 |---|---|---|
@@ -39,11 +39,13 @@ naboo compare --baselines runs/baselines --ga runs/default --moo runs/moo --out 
 
 O modo C reproduz; F e EMC saem melhores que no artigo. O orçamento (180 s num Raspberry Pi) foi estimado em avaliações, então os números absolutos dependem dele.
 
+Obs.: sobre o modo A, a queda vem principalmente do orçamento e da variação entre sementes. Com 7.500 avaliações e uma execução por mapa, o A fica em 62%, mas o mesmo orçamento com 3 sementes juntas (n=150) dá 72%, e a variação entre sementes vai de 62% a 84%. Com 20.000 avaliações ele chega a 74%, igual ao artigo.
+
 **Estudos com o GA:**
 
 - Tratar obstáculo como restrição (`rules`) em vez de penalidade sobe o modo A, o mais difícil, de 72% para 93%.
 - Trocar o restart por crowding dobra a diversidade, mas não melhora a viabilidade e alonga as rotas.
-- Populações grandes prejudicam com 7 500 avaliações (poucas gerações) e deixam de prejudicar com 30 000.
+- Populações grandes prejudicam com 7.500 avaliações (poucas gerações) e deixam de prejudicar com 30.000.
 - A mutação `insert` é o operador essencial; o crossover pouco importa.
 
 **Comparação com A\*, RRT\* e NSGA-II** (50 mapas, uma execução por mapa):
@@ -69,7 +71,7 @@ Ressalvas: uma execução por mapa, tempos medidos em processos diferentes e or�
 - `results/`: tabelas dos experimentos
 - `reports/`: artigo original (PDF e notebook reproduzível) e imagens
 - `experiments/`: resultados e notebooks do projeto original
-- `design/`: diagramas do fluxo do algoritmo e dos experimentos
+- `design/`: diagramas do fluxo do algoritmo e dos experimentos do projeto original
 
 ## Créditos
 
