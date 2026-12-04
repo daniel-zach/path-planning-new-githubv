@@ -1,13 +1,9 @@
-import pandas as pd
-
-# import numpy as np
 import itertools
-import matplotlib.pyplot as plt
+
 import matplotlib.patches as patches
+import matplotlib.pyplot as plt
+import pandas as pd
 from matplotlib.path import Path
-
-
-from sklearn import preprocessing
 
 
 cor_area_nn = "#25283d"  # Yankees Blue
@@ -19,10 +15,10 @@ cor_ori_dest = "#880044"  # Pink Raspberry
 
 def new_shape(vert, color="navajowhite", lw=0.25):
 
-    # print(vert)
     assert len(vert) >= 3, "At least 3 vertices to form a shape"
 
-    vert.append(vert[0])
+    # Work on a copy: closing the polygon must not mutate the caller's (map's) vertex list
+    vert = list(vert) + [vert[0]]
 
     vertices = []
 
@@ -186,26 +182,30 @@ def plot_map(wp_style="-x", **kwargs):
     # plt.savefig('out.png')
 
     if "save" in kwargs:
-        plt.savefig(kwargs["save"])
+        fig.savefig(kwargs["save"])
 
     if "show" in kwargs:
         plt.show()
+    elif kwargs.get("close", "save" in kwargs):
+        # saved-only figures are closed, otherwise batch runs leak one figure per call
+        plt.close(fig)
+
+    return fig
 
 
 def plot_stats(ag_trace, normalize=True):
     dft = pd.DataFrame.from_dict(ag_trace)
 
     if normalize:
-        x = dft.values  # returns a numpy array
-        min_max_scaler = preprocessing.MinMaxScaler()
-        x_scaled = min_max_scaler.fit_transform(x)
-        dft = pd.DataFrame(x_scaled, columns=dft.columns)
+        # min-max scaling per column (constant columns map to 0)
+        span = (dft.max() - dft.min()).replace(0, 1)
+        dft = (dft - dft.min()) / span
 
-    fig = go.Figure()
-
+    fig, ax = plt.subplots()
     for column in dft.columns:
-        fig.add_trace(go.Scatter(x=dft.index, y=dft[column], name=column))
-    fig.show()
+        ax.plot(dft.index, dft[column], label=column)
+    ax.legend()
+    return fig
 
 
 def _graph_sub(A, B):

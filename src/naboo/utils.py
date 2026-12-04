@@ -1,7 +1,5 @@
 import itertools
 import collections
-from scipy.stats import norm
-
 import math
 
 Vector = collections.namedtuple("Vector", "x y")
@@ -53,10 +51,8 @@ def point_in_polygon(point, polygon):
         if ray_intersects_segment(point, A, B):
             count += 1
 
-    if count % 2 == 0:  # Odd
-        return False
-    else:
-        return True  # Inside the polygon
+    # Even number of crossings -> outside; odd -> inside the polygon
+    return count % 2 == 1
 
 
 def ray_intersects_segment(P, A, B):
@@ -67,11 +63,14 @@ def ray_intersects_segment(P, A, B):
     #     (B must be "above" A)
 
     # To avoid the "ray on vertex" problem, the point is moved upward of a small quantity epsilon.
-    if P.y == A.y or P.y == B.y:
-        P.y += epsilon
+    # NOTE: points are immutable namedtuples, so the shifted ordinate lives in a local variable
+    # (the original code tried to assign to ``P.y``, which raises AttributeError).
+    py = P.y
+    if py == A.y or py == B.y:
+        py += epsilon
 
     # Point higher or lower than polygon
-    if P.y < A.y or P.y > B.y:
+    if py < A.y or py > B.y:
         return False
 
     # Point to the right of the polygon
@@ -91,7 +90,7 @@ def ray_intersects_segment(P, A, B):
                 m_red = 99999999  # Infinite
 
             if A.x != P.x:
-                m_blue = (P.y - A.y) / (P.x - A.x)
+                m_blue = (py - A.y) / (P.x - A.x)
             else:
                 m_blue = 99999999  # Infinite
 
@@ -287,6 +286,8 @@ def _prob_collision(distance, uncertainty):
 
     # mi    : média         : location
     # sigma : desvio padrão : scale
+
+    from scipy.stats import norm  # lazy import: only the chance-constraint variant needs scipy
 
     return norm.sf(distance, loc=0, scale=uncertainty)
 

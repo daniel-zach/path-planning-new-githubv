@@ -1,2 +1,12 @@
-.ipynb_checkpoints
-__pycache__
+__pycache__/
+*.py[cod]
+*.egg-info/
+.ipynb_checkpoints/
+.pytest_cache/
+.venv/
+venv/
+build/
+dist/
+
+# Outputs of new experiment runs (see `naboo run`); curated summaries live in results/
+/runs/

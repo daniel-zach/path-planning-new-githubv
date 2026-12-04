@@ -1,19 +1,61 @@
+"""Hybrid Genetic Algorithm (GA + Ray Casting) for UAV path planning.
+
+Algorithm as in Souza & Toledo (IEEE CEC 2020).  Compared with the original module this
+version keeps the algorithm unchanged but makes it *reproducible and measurable*:
+
+* every random draw goes through an injectable :class:`random.Random` (``rng`` / ``seed``),
+  so a run is a pure function of (map, parameters, seed, budget);
+* the stop criterion can be a number of fitness evaluations (``max_evaluations``) -
+  deterministic and hardware independent - besides the original wall-clock limit;
+* the run records the best-so-far curve and the first feasible solution (both in
+  evaluations and in seconds), which is what the experiments need;
+* the obstacle penalty can use the vectorised :mod:`naboo.geometry_fast` (default) that
+  is verified to be bit-identical to the reference ray-casting loops.
+"""
+
 import collections
 import random
 import time
+from math import ceil, cos, sin, sqrt
 
-from math import cos, sin, sqrt, ceil
-
-# from itertools import tee
-
-from src.naboo.utils import pairwise, point_in_polygon, segment_in_polygon, euclidean_distance
-
-# from genetic.utils import _distance_wp_area, _prob_collision
-
-from src.naboo.model import CartesianPoint  # , Version
+from naboo.geometry_fast import ObstacleField
+from naboo.model import CartesianPoint
+from naboo.utils import (
+    euclidean_distance,
+    pairwise,
+    point_in_polygon,
+    segment_in_polygon,
+)
 
 Gene = collections.namedtuple("Gene", "a e")
 GeneDecoded = collections.namedtuple("GeneDecoded", "x y v al")
+
+# Order of the entries in ``Subject.fitness_trace`` (raw, un-weighted terms).
+# In ``emergency`` mode the destination term is fixed to 0 and ``safe_zone`` is appended.
+PLANNING_TERMS = (
+    "dist_to_goal",
+    "obstacles",
+    "consumption",
+    "curvature",
+    "dna_length",
+    "path_length",
+)
+EMERGENCY_TERMS = PLANNING_TERMS + ("safe_zone",)
+
+PLANNING_MODES = ("planning", "emergency", "chance_constraint")
+
+
+def is_feasible(fitness_trace, planning_mode="planning", goal_radius=2.0):
+    """Feasibility label used in the paper, computed from a raw ``fitness_trace``.
+
+    * mission (``planning`` / ``chance_constraint``): no obstacle hit and the last waypoint
+      within ``goal_radius`` metres of the destination ("Feasible", Sec. Results);
+    * ``emergency``: no obstacle hit and the last waypoint inside a safe (bonus) zone.
+    """
+    obstacles = fitness_trace[1]
+    if planning_mode == "emergency":
+        return obstacles == 0 and fitness_trace[6] > 0
+    return obstacles == 0 and fitness_trace[0] <= goal_radius
 
 
 class Subject:
@@ -38,88 +80,54 @@ class Subject:
         start_time=None,
         generation=None,
         id=-1,
-        **kwargs
+        rng=None,
+        dna=None,
+        **kwargs,
     ):
-        # codificação - u
-        # dna = [Gene, ...]
-        #     Gene = [a, e]
-        #         a = float: aceleração
-        #         e = float: variação angular
-
-        # decodificação - x
-        # dna_decoded = [GeneDecoded, ...]
-        #     GeneDecoded = (x, y, v, al)
-        #         x  = : Posição do VANT no eixo x (aka px)
-        #         y  = : Posição do VANT no eixo y (aka py)
-        #         v  = : Velocidade do VANT na horizontal
-        #         al = : ângulo (direção) do VANT na horizontal
+        # codificação - u:  dna = [Gene, ...],  Gene = (a, e)  (aceleração, variação angular)
+        # decodificação - x: dna_decoded = [GeneDecoded, ...], GeneDecoded = (x, y, v, al)
+        self.rng = rng if rng is not None else random.Random()
 
         # VANT
-        # px0   int : Posição inicial no eixo x (m)
-        # py0   int : Posição inicial no eixo y (m)
-        # v0    int : Velocidade Inicial (m/s)
-        # al0   int : Ângulo inicial (graus)
-        self.gene_decoded_0 = GeneDecoded(
-            px0, py0, v0, al0
-        )  # GeneDecoded : objeto contendo o gene decodificado de posição 0
-        self.v_min = v_min  # float : Velocidade máxima (m/s)
-        self.v_max = v_max  # float : Velocidade mínima (m/s)
-        self.e_min = e_min  # int   : Velocidade angular mínima (graus/s)
-        self.e_max = e_max  # int   : Velocidade angular máxima (graus/s)
-        self.a_min = a_min  # float : Aceleração mínima (m/s**2)
-        self.a_max = a_max  # float : Aceleração máxima (m/s**2)
+        self.gene_decoded_0 = GeneDecoded(px0, py0, v0, al0)
+        # NOTE: v_min / v_max are kept for API compatibility but are NOT enforced by the
+        # decoding (same as the original code).
+        self.v_min = v_min
+        self.v_max = v_max
+        self.e_min = e_min  # angular-rate bounds (the decoding uses them as radians/step)
+        self.e_max = e_max
+        self.a_min = a_min  # acceleration bounds (m/s**2)
+        self.a_max = a_max
 
         # Modelo
-        self.T_min = T_min  # int : Valor mínimo para o horizonte de planejamento
-        self.T_max = T_max  # int : Valor máximo para o horizonte de planejamento
-        self.delta_T = delta_T  # int : Discretização do tempo (s) Tempo que leva de um waypoint até o outro
-        self.m = m  # float : Massa do VANT (!=0) (gramas)
+        self.T_min = T_min  # horizonte de planejamento mínimo
+        self.T_max = T_max  # horizonte de planejamento máximo
+        self.delta_T = delta_T  # discretização do tempo (s)
+        self.m = m
 
         # Parametros do indivíduo
-        self.mutation_prob = (
-            mutation_prob  # float : Probabilidade de ocorrer uma mutação no dna (%)
-        )
-        self.fitness = None  # float : Fitness do indivíduo
-        # self.birth_time    = None          # time  : Hora que o indivíduo é criado
-        self.dna = None  # list  : Conjunto de genes formando o DNA ([Gene, ...])
-        self.dna_decoded = None  # list  : DNA decodificado ([GeneDecoded, ...])
-        # spawn_mode="random",
-        # self.spawn_mode = spawn_mode  # str   : Tipo de incialização do DNA {'random'}
-        self.start_time = start_time  # time  : a hora em que o genético começou a rodar
+        self.mutation_prob = mutation_prob
+        self.fitness = None
+        self.fitness_trace = None
+        self.dna = None
+        self.dna_decoded = None
+        self.start_time = start_time
         self.generation = generation
         self.id = id
         self.parents = []
+        self.birth_time = None
+        self.eval_idx = None  # index (1-based) of the fitness evaluation that scored it
 
-        # assert version, 'Algorithm version must be informed!\nEx: Version("alpha","RC")'
-        # if version.major == "alpha":  # Sem otimização em T
-        #     self.T = T
-        #     self.mutation_choices = [self._mutation_creep, self._mutation_change]
-        # elif version.major == "beta":  # Com otimização em T
-        #     self.T = random.randint(
-        #         T_min, T_max
-        #     )  # int : Horizonte de planejamento (quantidade de waypoints)
-        #     self.mutation_choices = [
-        #         self._mutation_remove,
-        #         self._mutation_insert,
-        #         self._mutation_creep,
-        #         self._mutation_change,
-        #     ]
-
-        self.T = random.randint(
-            T_min, T_max
-        )  # int : Horizonte de planejamento (quantidade de waypoints)
-        # self.mutation_choices = [
-        #     self._mutation_remove,
-        #     self._mutation_insert,
-        #     self._mutation_creep,
-        #     self._mutation_change,
-        # ]
-
-        # self.spawn(mode=spawn_mode)
-        self.spawn()
+        if dna is None:
+            # horizonte de planejamento (quantidade de waypoints), sorteado em [T_min, T_max]
+            self.T = self.rng.randint(T_min, T_max)
+            self.spawn()
+        else:
+            self.T = len(dna)
+            self.dna = dna
 
     def __repr__(self):
-        return f'({self.id}, {self.parents})'
+        return f"({self.id}, {self.parents})"
 
     # ---
 
@@ -131,6 +139,7 @@ class Subject:
             "fitness": self.fitness,
             "fitness_trace": self.fitness_trace,
             "birth_time": self.birth_time,
+            "eval_idx": self.eval_idx,
             "route": self.get_route(),
         }
 
@@ -153,161 +162,97 @@ class Subject:
     # ---
 
     def spawn(self):
-        # def spawn(self, mode):
-        #     self.dna = [self._build_gene(mode) for _ in range(self.T)]
         self.dna = [self._build_gene() for _ in range(self.T)]
 
     def _build_gene(self):
-        # def _build_gene(self, mode="random"):
-        #     # Inicialização aleatória gera valores com distribuição uniforme
-        #     if mode == "random":
-        #         a = random.uniform(self.a_min, self.a_max)
-        #         e = random.uniform(self.e_min, self.e_max)
         # Inicialização aleatória gera valores com distribuição uniforme
-        a = random.uniform(self.a_min, self.a_max)
-        e = random.uniform(self.e_min, self.e_max)
-
+        a = self.rng.uniform(self.a_min, self.a_max)
+        e = self.rng.uniform(self.e_min, self.e_max)
         return Gene(a, e)
 
     # ---
 
     def decode(self):
-        # self.dna_decoded = [self._decode_gene() for i in range(len(self.dna))]
-        self.dna_decoded = (
-            self._decode_gene()
-        )  # TODO: Organizar, voltar como era a linha de cima. Fazer função abaixo só computar o gene
-        self.birth_time = time.time() - self.start_time
+        self.dna_decoded = self._decode_gene()
+        self.birth_time = (
+            time.time() - self.start_time if self.start_time is not None else 0.0
+        )
 
     def _decode_gene(self):
         dna = self.dna
-
-        # parametros
         delta_T = self.delta_T
-        # m = self.m
 
-        dna_decoded = []
-        dna_decoded.append(self.gene_decoded_0)
+        dna_decoded = [self.gene_decoded_0]
 
-        for i in range(0, len(dna)):
-            # dna
+        for i in range(len(dna)):
             a = dna[i].a
             e = dna[i].e
 
-            # dna decodificado
-            px = dna_decoded[i].x
-            py = dna_decoded[i].y
-            v = dna_decoded[i].v
-            al = dna_decoded[i].al
-
-            # F = self.__F(v)
+            px, py, v, al = dna_decoded[i]
 
             # Equações descritas em (Arantes 2016) - adaptações por Claudio (jan/20)
-            _px = px + (v * cos(al) * delta_T) + (a * cos(al) * ((delta_T ** 2) / 2))
-            _py = py + (v * sin(al) * delta_T) + (a * sin(al) * ((delta_T ** 2) / 2))
-            _v = v + (a * delta_T)  # - ((F / m) * delta_T)
+            _px = px + (v * cos(al) * delta_T) + (a * cos(al) * ((delta_T**2) / 2))
+            _py = py + (v * sin(al) * delta_T) + (a * sin(al) * ((delta_T**2) / 2))
+            _v = v + (a * delta_T)
             _al = al + (e * delta_T)
 
             dna_decoded.append(GeneDecoded(_px, _py, _v, _al))
 
         return dna_decoded
 
-    def __F(self, v):
-        # Equação do Arrasto
-        # Disponível em https://pt.wikipedia.org/wiki/Equa%C3%A7%C3%A3o_do_arrasto
-        # Versão utilizada ((Arantes, 2016) equação 3.5)
-
-        Cd = 0.8  # float : Coeficiente de arrasto, específico para cada aeronave
-        #         (considerado Angled Cube) obtido de https://pt.wikipedia.org/wiki/Coeficiente_de_resist%C3%AAncia_aerodin%C3%A2mica
-        rho = 1.225  # float : Massa específica do fuído (aka densidade) (k/m**3)
-        #         (a 15 graus Celsius) Valor de rho obtido de https://pt.m.wikipedia.org/wiki/Densidade_do_ar
-        A = 1.0  # float : Área de referência # TODO: o que é isso?
-        # v = v       # float : Velocidade do Vant no instante t (fornecido como parâmetro da função)
-
-        F = 0.5 * Cd * rho * A * (v ** 2)
-
-        return F
-
     # ---
 
     def crossover(self, parent2, Specie, **kwargs):
-        dna = random.choice([self._OX, self._BLX_Alpha])(self.dna, parent2.dna)
+        dna = self.rng.choice([self._OX, self._BLX_Alpha])(self.dna, parent2.dna)
         dna = self._complete(dna, self.dna, parent2.dna)
-        child = self.generate(dna, Specie, **kwargs)
-        return child
+        return self.generate(dna, Specie, **kwargs)
 
     def _OX(self, dna1, dna2):
-        dna = []
-        for gene1, gene2 in zip(dna1, dna2):
-            dna.append(random.choice([gene1, gene2]))
-        return dna
+        return [self.rng.choice([g1, g2]) for g1, g2 in zip(dna1, dna2)]
 
     def _BLX_Alpha(self, dna1, dna2):
         dna = []
         for gene1, gene2 in zip(dna1, dna2):
-            a = self.__BLX_ALpha_select_gene(gene1.a, gene2.a)
-            e = self.__BLX_ALpha_select_gene(gene1.e, gene2.e)
-            if a > self.a_max:
-                a = self.a_max
-            elif a < self.a_min:
-                a = self.a_min
-
-            if e > self.e_max:
-                e = self.e_max
-            elif e < self.e_min:
-                e = self.e_min
-
-            gene = Gene(a, e)
-            dna.append(gene)
-
+            a = self._blx_alpha_select_gene(gene1.a, gene2.a)
+            e = self._blx_alpha_select_gene(gene1.e, gene2.e)
+            a = min(max(a, self.a_min), self.a_max)
+            e = min(max(e, self.e_min), self.e_max)
+            dna.append(Gene(a, e))
         return dna
 
-    def __BLX_ALpha_select_gene(self, x, y):
-        # x - Gene : gene do pai 1
-        # y - Gene : gene do pai 2
-        alpha = random.uniform(0, 1)
+    def _blx_alpha_select_gene(self, x, y):
+        alpha = self.rng.uniform(0, 1)
         d = abs(x - y)
-        u = random.uniform(min(x, y) - alpha * d, max(x, y) + alpha * d)
-        return u
+        return self.rng.uniform(min(x, y) - alpha * d, max(x, y) + alpha * d)
 
     def _complete(self, dna, dna1, dna2):
         # Adiciona os genes restantes da diferença de tamanho entre os dois DNAs
-
         if len(dna1) > len(dna2):
-            bigger = dna1
-            smaller = dna2
+            bigger, smaller = dna1, dna2
         else:
-            bigger = dna2
-            smaller = dna1
+            bigger, smaller = dna2, dna1
 
         for i in range(len(smaller) - 1, len(bigger) - 1):
-            if random.random() < 0.5:
+            if self.rng.random() < 0.5:
                 dna.append(bigger[i])
 
         return dna
 
     def generate(self, dna, Specie, **kwargs):
         # Cria um filho com os mesmos parametros do pai, mas com um dna fornecido
-        # child = copy.deepcopy(self)
-        child = Specie(
-            start_time=self.start_time,
-            **kwargs
-        )
-        child.dna = dna
+        child = Specie(start_time=self.start_time, rng=self.rng, dna=dna, **kwargs)
         child.decode()
         return child
 
     # ---
 
     def mutation(self, mutation_prob=None):
-        mutation_prob = (
-            self.mutation_prob if not mutation_prob else mutation_prob
-        )  # 0.7
+        mutation_prob = self.mutation_prob if not mutation_prob else mutation_prob
 
         # Tem uma probabilidade mutation_prob de mutar o gene ou não
-        if random.random() < mutation_prob:
+        if self.rng.random() < mutation_prob:
             # Seleciona aleatoriamente uma das formas de mutação
-            # new_dna = random.choice(self.mutation_choices)(self.dna)
-            new_dna = random.choice(
+            new_dna = self.rng.choice(
                 [
                     self._mutation_remove,
                     self._mutation_insert,
@@ -324,21 +269,15 @@ class Subject:
         return False
 
     def _mutation_change(self, dna):
-        # Reinicia um gene aleatoriamente
-        new_dna = []
-        for gene in dna:
-            if random.random() < 0.5:
-                # new_dna.append(self._build_gene("random"))
-                new_dna.append(self._build_gene())
-            else:
-                new_dna.append(gene)
-
-        return new_dna
+        # Reinicia genes aleatoriamente (cada gene com 50 % de chance)
+        return [
+            self._build_gene() if self.rng.random() < 0.5 else gene for gene in dna
+        ]
 
     def _mutation_remove(self, dna):
         # Remove UM gene aleatório do DNA
         if len(dna) > self.T_min:
-            i = random.randint(0, len(dna) - 1)
+            i = self.rng.randint(0, len(dna) - 1)
             dna.pop(i)
             return dna
         return None
@@ -346,39 +285,26 @@ class Subject:
     def _mutation_insert(self, dna):
         # Insere UM gene aleatório no DNA em uma posição aleatória
         if len(dna) < self.T_max:
-            i = random.randint(0, len(dna) - 1)
-            gene = self._build_gene()
-            dna.insert(i, gene)
+            i = self.rng.randint(0, len(dna) - 1)
+            dna.insert(i, self._build_gene())
             return dna
         return None
 
     def _mutation_creep(self, dna):
         # Muta em um pequeno valor aleatorio todos os genes
-        new_dna = []
-        for gene in dna:
-            a = self.__mute(gene.a, self.a_min, self.a_max)
-            e = self.__mute(gene.e, self.e_min, self.e_max)
+        return [
+            Gene(
+                self._mute(gene.a, self.a_min, self.a_max),
+                self._mute(gene.e, self.e_min, self.e_max),
+            )
+            for gene in dna
+        ]
 
-            # TODO2: otimizar
-            new_gene = Gene(a, e)
-            new_dna.append(new_gene)
-
-        return new_dna
-
-    def __mute(self, val, min_val, max_val):
-        mutation_rate = random.uniform(0, max_val * 0.5)
-        s = random.choice([1, -1])
+    def _mute(self, val, min_val, max_val):
+        mutation_rate = self.rng.uniform(0, max_val * 0.5)
+        s = self.rng.choice([1, -1])
         val = val * (1 + (mutation_rate * s))
-
-        # Checa se não estoura os limites
-        if val > max_val:
-            val = max_val
-        elif val < min_val:
-            val = min_val
-        # val = max(val, min_val)
-        # val = min(val, max_val)
-
-        return val
+        return min(max(val, min_val), max_val)
 
     # ---
 
@@ -400,65 +326,91 @@ class Genetic:
         C_t=10,
         C_dist=1,
         C_z_bonus=-100,
-        max_exec_time=1,
+        max_exec_time=None,
+        max_evaluations=None,
         min_precision=1.0,
         k_tournament=2,
         gps_imprecision=1,
         big_delta=1,
-        planning_mode='planning',
-        **kwargs
+        planning_mode="planning",
+        goal_radius=2.0,
+        rng=None,
+        seed=None,
+        fast_geometry=True,
+        **kwargs,
     ):
+        if planning_mode not in PLANNING_MODES:
+            raise ValueError(
+                f"planning_mode must be one of {PLANNING_MODES}, got {planning_mode!r}"
+            )
+        if max_exec_time is None and max_evaluations is None:
+            max_exec_time = 1  # original default
+
         # Modelo
-        self.Specie = Specie  # objeto : Definição da classe (não a instância)
-        self.mapa = mapa  # Mapa : Mapa com as características da missão
+        self.Specie = Specie  # classe (não a instância)
+        self.mapa = mapa  # Mapa com as características da missão
 
         # Parâmetros
-        self.taxa_cross = taxa_cross  # float : Taxa de ocorrencia do crossover [0,1]
-        self.population_size = population_size  # int : Quantidade máxima de indivíduos na população
-        self.C_d = C_d  # int : Custo associado ao fitness de destino
-        self.C_obs = C_obs  # int : Custo associado ao fitness de obstáculos
-        self.C_con = C_con  # int : Custo associado ao fitness de consumo de combustível
-        self.C_cur = C_cur  # int : Custo associado ao fitness de curvatura da rota
-        self.C_t = C_t  # int : Custo associado ao fitness do tamanho do DNA (T ou horizonte de planejamento)
-        self.C_dist = C_dist  # int : Custo associado ao fitness de tamanho da rota.
-        self.C_z_bonus = C_z_bonus  # int : Custo associado ao fitness de zonas bonificadoras. Esse custo deve ser negativo (< 0).
-        self.max_exec_time = max_exec_time  # float : Tempo máximo de execução - Stop criteria (segundos)
-        self.min_precision = min_precision  # float : Precisão mínima de acerto ao destino (metros)
-        self.k_tournament = k_tournament  # int : Quantidade de indivíduos disputando o torneio
-        self.gps_imprecision = gps_imprecision  # float : Imprecisão do GPS (metros)
+        self.taxa_cross = taxa_cross  # crossover: ceil(taxa_cross * population_size) filhos por rodada
+        self.population_size = population_size
+        self.C_d = C_d  # custo: distância ao destino
+        self.C_obs = C_obs  # custo: obstáculos
+        self.C_con = C_con  # custo: consumo
+        self.C_cur = C_cur  # custo: curvatura
+        self.C_t = C_t  # custo: tamanho do DNA (horizonte T)
+        self.C_dist = C_dist  # custo: comprimento da rota
+        self.C_z_bonus = C_z_bonus  # custo: zonas bonificadoras (< 0 = recompensa)
+        self.max_exec_time = max_exec_time  # s (None = sem limite de tempo)
+        self.max_evaluations = max_evaluations  # nº de avaliações de fitness (None = sem limite)
+        self.min_precision = min_precision  # m: erro de destino abaixo do qual fit_d = 0
+        self.k_tournament = k_tournament
+        self.gps_imprecision = gps_imprecision
         self.big_delta = big_delta
-        self.planning_mode = planning_mode  # str : Diz qual tipo de função fitness será utilizada: planning, emergency
+        self.planning_mode = planning_mode
+        self.goal_radius = goal_radius  # m: raio de "viabilidade" usado nas métricas
 
-        # Versionamento
-        # version=Version("beta", "RC"),
-        # self.version = version
+        self.rng = rng if rng is not None else random.Random(seed)
+        self.seed = seed
 
         # Alguns dos valores do kwargs são passados para a instanciação dos indivíduos
         self.kwargs = kwargs
 
-        # Inicialização
+        self.fast_geometry = fast_geometry
+        self._field = ObstacleField(mapa.areas_n_inf) if fast_geometry else None
+
+        self._reset_state()
+
+    def _reset_state(self):
         self.population = None
         self.fitnesses = None
         self.best = None
-        # self.ancestry = []
         self.history = []
         self.current_id = 0
+        self.generation = 0
+        self.start_time = None
+        self.evaluations = 0
+        self.progress = []  # best-so-far curve: dicts, one per improvement
+        self.first_feasible = None  # dict (eval / time / fitness) of the first feasible subject
+        self._best_seen = float("inf")
 
-    def run(self, max_exec_time=None, verbose=False, info=False, debug=False):
-        self.max_exec_time = max_exec_time if max_exec_time else self.max_exec_time
+    # ------------------------------------------------------------------
+    def run(self, max_exec_time=None, max_evaluations=None, verbose=False, info=False, debug=False):
+        if max_exec_time:
+            self.max_exec_time = max_exec_time
+        if max_evaluations:
+            self.max_evaluations = max_evaluations
+
+        self._reset_state()
 
         # Acompanhamento do tempo (critério de parada)
         self.start_time = time.time()
-        self.generation = 0
 
         # Genesis
         self.population = self._genesis(self.Specie, self.population_size)
-
-        # Inicializar
         self._decode(self.population)
 
         # Avaliar
-        self.fitnesses = [self._fitness(subject, self.mapa) for subject in self.population]
+        self.fitnesses = [self._evaluate(subject) for subject in self.population]
 
         # Criar História
         self.history = [subject.to_dict() for subject in self.population]
@@ -466,18 +418,16 @@ class Genetic:
         # Escolher melhor de todos
         self.best = self.population[self.fitnesses.index(min(self.fitnesses))]
 
-        # self.ancestry.append(self.best)
-
-        # self.trace = []
-
         while not self.stop_criteria():
             self.flag_newborn = self.population_size
 
-            while not self.converge():
+            while not self.converge() and not self.stop_criteria():
                 self.flag_newborn = 0
                 self.generation += 1
 
                 for _ in range(ceil(self.taxa_cross * self.population_size)):
+                    if self.stop_criteria():
+                        break
 
                     # Seleção por torneio
                     parent1, parent2 = self._tournament(self.population, k=self.k_tournament)
@@ -489,57 +439,74 @@ class Genetic:
                     child.mutation()
 
                     # Fitness
-                    self._fitness(child, self.mapa)
+                    self._evaluate(child)
 
                     # Adicionar filho na população
                     self._insert(child, parent1, parent2)
 
-            # Reiniciar rotas
-            self.population = []
+            if self.stop_criteria():
+                break
+
+            # Convergiu: reiniciar rotas ("meteoro"), preservando o melhor de todos
             self.population = self._genesis(self.Specie, self.population_size - 1)
-
-            # Inicializar
             self._decode(self.population)
-
-            # Avaliar
-            self.fitnesses = [self._fitness(subject, self.mapa) for subject in self.population]
-
-            # Criar História
+            self.fitnesses = [self._evaluate(subject) for subject in self.population]
             self.history.extend([subject.to_dict() for subject in self.population])
 
             # Nunca matar o melhor de todos
             self.population.append(self.best)
             self.fitnesses.append(self.best.fitness)
-
-            # Escolher melhor de todos
             self.best = self.population[self.fitnesses.index(min(self.fitnesses))]
-
-            # Print
-            # print("Meteoro! Reiniciando rotas")
 
         return self.best
 
     # ---
 
+    def _evaluate(self, subject):
+        """Score ``subject`` (counts against the budget) and update the run bookkeeping."""
+        self.evaluations += 1
+        subject.eval_idx = self.evaluations
+        fitness = self._fitness(subject, self.mapa)
+
+        elapsed = time.time() - self.start_time
+        if fitness < self._best_seen:
+            self._best_seen = fitness
+            self.progress.append(
+                {
+                    "eval": self.evaluations,
+                    "time": elapsed,
+                    "fitness": fitness,
+                    "fitness_trace": list(subject.fitness_trace),
+                }
+            )
+        if self.first_feasible is None and self.is_feasible(subject.fitness_trace):
+            self.first_feasible = {
+                "eval": self.evaluations,
+                "time": elapsed,
+                "fitness": fitness,
+            }
+        return fitness
+
+    def is_feasible(self, fitness_trace):
+        return is_feasible(fitness_trace, self.planning_mode, self.goal_radius)
+
     def _insert(self, child, parent1, parent2):
         # Verifica se um indivíduo é digno de entrar na população e tomar o lugar de um de seus pais
-
         self.flag_newbest = False
 
         if child.fitness < parent1.fitness:
             child.set_parents(parent1, parent2)
-            self.__substitute(child, parent1)
+            self._substitute(child, parent1)
 
         elif child.fitness < parent2.fitness:
             child.set_parents(parent2, parent1)
-            self.__substitute(child, parent2)
+            self._substitute(child, parent2)
 
         if child.fitness < self.best.fitness:
             self.best = child
-            # self.ancestry.append(child)
             self.flag_newbest = True
 
-    def __substitute(self, child, parent):
+    def _substitute(self, child, parent):
         i_parent = self.population.index(parent)
 
         child.set_generation(self.generation)
@@ -558,16 +525,18 @@ class Genetic:
     # ---
 
     def stop_criteria(self):
-        # Para a execução depois de uma quantidade de segundos
-        if (time.time() - self.start_time) >= self.max_exec_time:
+        if self.max_evaluations is not None and self.evaluations >= self.max_evaluations:
+            return True
+        if (
+            self.max_exec_time is not None
+            and (time.time() - self.start_time) >= self.max_exec_time
+        ):
             return True
         return False
 
     def converge(self):
         # Converge caso nenhum novo indivíduo seja adicinado
-        if self.flag_newborn == 0:
-            return True
-        return False
+        return self.flag_newborn == 0
 
     # ---
 
@@ -579,300 +548,151 @@ class Genetic:
                 start_time=self.start_time,
                 generation=self.generation,
                 id=current_id + i,
-                **self.kwargs
+                rng=self.rng,
+                **self.kwargs,
             )
             for i in range(population_size)
         ]
 
         self.current_id = current_id + population_size
-        # Removed parameter: version=self.version,
         return population
-
-    # ---
 
     def _decode(self, population):
         for subject in population:
             subject.decode()
         return True
 
-    # ---
+    # ------------------------------------------------------------------
+    # Fitness
 
     def _fitness(self, subject, mapa):
-        if self.planning_mode == 'planning':
+        if self.planning_mode == "planning":
             return self._fitness_planning(subject, mapa)
-
-        elif self.planning_mode == 'emergency':
+        if self.planning_mode == "emergency":
             return self._fitness_emergency(subject, mapa)
+        return self._fitness_chance_constraint(subject, mapa)
 
-        elif self.planning_mode == 'chance_constraint':
-            return self._fitness_chance_constraint(subject, mapa)
-
-
-    def _fitness_chance_constraint(self, subject, mapa):
-
-        fit_d = self.__fitness_destination(subject, mapa)
-        # fit_obs = self.__fitness_obstacles(subject, mapa)
-        fit_obs_cc = self.__fitness_obstacles_chance_constraint(subject, mapa)
-        fit_con = self.__fitness_consumption(subject, mapa)
-        fit_cur = self.__fitness_curves(subject, mapa)
-        fit_t = self.__fitness_t(subject, mapa)
-        fit_dist = self.__fitness_distance(subject, mapa)
-
-        save_fitness_trace = [
-            fit_d,
-            fit_obs,
-            fit_con,
-            fit_cur,
-            fit_t,
-            fit_dist,
-        ]
-
-        fitness_trace = [
-            self.C_d * fit_d,
-            self.C_obs * fit_obs,
-            self.C_con * fit_con,
-            self.C_cur * fit_cur,
-            self.C_t * fit_t,
-            self.C_dist * fit_dist,
-        ]
-
-        fitness = sum(fitness_trace)
-
-        subject.set_fitness(fitness, save_fitness_trace)
-
+    def _finish(self, subject, trace, weights):
+        fitness = sum(w * t for w, t in zip(weights, trace))
+        subject.set_fitness(fitness, list(trace))
         return fitness
 
-    def __fitness_obstacles_chance_constraint(self, subject, mapa):
-        # Prioriza rotas que não ultrapassem obstáculos
-        count = 0
-
-        for gene_decoded_t1, gene_decoded_t2 in pairwise(subject.dna_decoded):
-            # Utiliza somente as áreas infladas para cálculo
-            for area_n in mapa.areas_n_inf:
-                wp1 = CartesianPoint(gene_decoded_t1.x, gene_decoded_t1.y)
-                wp2 = CartesianPoint(gene_decoded_t2.x, gene_decoded_t2.y)
-
-                # Calcula se algum waypoint está dentro de algum obstáculo
-                if point_in_polygon(wp1, area_n):
-                    count += 1
-
-                # Calcula se alguma conexão entre os waypoints intersecciona algum obstáculo
-                if segment_in_polygon(wp1, wp2, area_n):
-                    count += 1
-
-        return count
-
-    def _fitness_emergency(self, subject, mapa):
-
-        # fit_d = self.__fitness_destination(subject, mapa)
-        fit_obs = self.__fitness_obstacles(subject, mapa)
-        fit_con = self.__fitness_consumption(subject, mapa)
-        fit_cur = self.__fitness_curves(subject, mapa)
-        fit_t = self.__fitness_t(subject, mapa)
-        fit_dist = self.__fitness_distance(subject, mapa)
-        fit_z_bonus = self.__fitness_z_bonus(subject, mapa)
-
-        save_fitness_trace = [
-            0,  # fit_d,
-            fit_obs,
-            fit_con,
-            fit_cur,
-            fit_t,
-            fit_dist,
-            fit_z_bonus,
-        ]
-
-        fitness_trace = [
-            0,  # self.C_d * fit_d,
-            self.C_obs * fit_obs,
-            self.C_con * fit_con,
-            self.C_cur * fit_cur,
-            self.C_t * fit_t,
-            self.C_dist * fit_dist,
-            self.C_z_bonus * fit_z_bonus
-        ]
-
-        fitness = sum(fitness_trace)
-
-        subject.set_fitness(fitness, save_fitness_trace)
-
-        return fitness
-
-    def __fitness_z_bonus(self, subject, mapa):
-        # Usa o Ray Casting para avaliar se o ponto final da rota está em uma região bonificadora
-
-        count = 0
-        distances = []
-
-        gene_decoded = subject.dna_decoded[-1]
-
-        # Utiliza as áreas bonificadoras para cálculo
-        for area in mapa.areas_b:
-            wp1 = CartesianPoint(gene_decoded.x, gene_decoded.y)
-            # wp2 = CartesianPoint(gene_decoded_t2.x, gene_decoded_t2.y)
-
-            # Calcula se algum waypoint está dentro de alguma área
-            if point_in_polygon(wp1, area):
-                count += 1
-
-            # Calcula a distância do ultimo ponto da rota com as zonas bonificadoras
-            distances.append(euclidean_distance(wp1, area[0]))
-
-            # Calcula se alguma conexão entre os waypoints intersecciona alguma área
-            # if segment_in_polygon(wp1, wp2, area):
-            #     count += 1
-
-        if count == 0:
-            count = -sum(distances)  # *-1 para penalizar a distância, i.e., quanto mais longe de uma zona bonificadora, pior.
-
-        return count
-
-    # def __fitness_z_bonus(self, subject, mapa):
-    #     # Usa o Ray Casting para avaliar se os pontos da rota estão em uma região bonificadora
-
-    #     count = 0
-
-    #     for gene_decoded_t1, gene_decoded_t2 in pairwise(subject.dna_decoded):
-    #         # Utiliza somente as áreas infladas para cálculo
-    #         for area_n in mapa.areas_b:
-    #             wp1 = CartesianPoint(gene_decoded_t1.x, gene_decoded_t1.y)
-    #             wp2 = CartesianPoint(gene_decoded_t2.x, gene_decoded_t2.y)
-
-    #             # Calcula se algum waypoint está dentro de alguma área
-    #             if point_in_polygon(wp1, area_n):
-    #                 count += 1
-
-    #             # Calcula se alguma conexão entre os waypoints intersecciona alguma área
-    #             if segment_in_polygon(wp1, wp2, area_n):
-    #                 count += 1
-
-    #     return count
+    def _common_terms(self, subject, mapa):
+        return (
+            self._f_destination(subject, mapa),
+            self._f_obstacles(subject, mapa),
+            self._f_consumption(subject),
+            self._f_curves(subject),
+            self._f_t(subject),
+            self._f_distance(subject),
+        )
 
     def _fitness_planning(self, subject, mapa):
+        trace = self._common_terms(subject, mapa)
+        weights = (self.C_d, self.C_obs, self.C_con, self.C_cur, self.C_t, self.C_dist)
+        return self._finish(subject, trace, weights)
 
-        fit_d = self.__fitness_destination(subject, mapa)
-        fit_obs = self.__fitness_obstacles(subject, mapa)
-        fit_con = self.__fitness_consumption(subject, mapa)
-        fit_cur = self.__fitness_curves(subject, mapa)
-        fit_t = self.__fitness_t(subject, mapa)
-        fit_dist = self.__fitness_distance(subject, mapa)
+    def _fitness_emergency(self, subject, mapa):
+        trace = (0,) + self._common_terms(subject, mapa)[1:] + (self._f_z_bonus(subject, mapa),)
+        weights = (
+            0,
+            self.C_obs,
+            self.C_con,
+            self.C_cur,
+            self.C_t,
+            self.C_dist,
+            self.C_z_bonus,
+        )
+        return self._finish(subject, trace, weights)
 
-        save_fitness_trace = [
-            fit_d,
-            fit_obs,
-            fit_con,
-            fit_cur,
-            fit_t,
-            fit_dist,
-        ]
+    def _fitness_chance_constraint(self, subject, mapa):
+        trace = list(self._common_terms(subject, mapa))
+        trace[1] = self._f_obstacles_chance_constraint(subject, mapa)
+        weights = (self.C_d, self.C_obs, self.C_con, self.C_cur, self.C_t, self.C_dist)
+        return self._finish(subject, trace, weights)
 
-        fitness_trace = [
-            self.C_d * fit_d,
-            self.C_obs * fit_obs,
-            self.C_con * fit_con,
-            self.C_cur * fit_cur,
-            self.C_t * fit_t,
-            self.C_dist * fit_dist,
-        ]
+    # --- terms
 
-        fitness = sum(fitness_trace)
-
-        subject.set_fitness(fitness, save_fitness_trace)
-
-        return fitness
-
-    def __fitness_destination(self, subject, mapa):
+    def _f_destination(self, subject, mapa):
         # Prioriza rotas que acertem o destino
-
         A = subject.dna_decoded[-1]  # Último waypoint da rota
-        B = mapa.destination  # Waypoint de destino
-
-        # Distância euclidiana entre o último ponto da rota e o ponto de destino
+        B = mapa.destination
         d = sqrt((B.x - A.x) ** 2 + (B.y - A.y) ** 2)
-
         # Determina uma precisão mínima aceita
-        if d < self.min_precision:  # min_precision default = 1.0
+        if d < self.min_precision:
             return 0
         return d
 
-    def __fitness_distance(self, subject, mapa):
+    def _f_distance(self, subject):
         # Prioriza rotas mais curtas
-
         d = 0
-        length = len(subject.dna_decoded)
-        for i in range(length - 1):
-            A = subject.dna_decoded[i]
-            B = subject.dna_decoded[i + 1]
-            # Distância euclidiana entre o último ponto da rota e o ponto de destino
+        states = subject.dna_decoded
+        for i in range(len(states) - 1):
+            A, B = states[i], states[i + 1]
             d += sqrt((B.x - A.x) ** 2 + (B.y - A.y) ** 2)
-
         return d
 
-    def __fitness_obstacles(self, subject, mapa):
-        # def __fitness_obstacles_RC(self, subject, mapa):
-        # Prioriza rotas que não ultrapassem obstáculos
+    def _f_obstacles(self, subject, mapa):
+        # Prioriza rotas que não ultrapassem obstáculos (somente áreas infladas)
+        states = subject.dna_decoded
+        if self._field is not None:
+            return self._field.count([s.x for s in states], [s.y for s in states])
+        return self._f_obstacles_reference(subject, mapa)
+
+    def _f_obstacles_reference(self, subject, mapa):
+        """Plain-python ray casting, exactly as described in the paper (slow)."""
         count = 0
-
-        for gene_decoded_t1, gene_decoded_t2 in pairwise(subject.dna_decoded):
-            # Utiliza somente as áreas infladas para cálculo
+        for g1, g2 in pairwise(subject.dna_decoded):
             for area_n in mapa.areas_n_inf:
-                wp1 = CartesianPoint(gene_decoded_t1.x, gene_decoded_t1.y)
-                wp2 = CartesianPoint(gene_decoded_t2.x, gene_decoded_t2.y)
-
-                # Calcula se algum waypoint está dentro de algum obstáculo
+                wp1 = CartesianPoint(g1.x, g1.y)
+                wp2 = CartesianPoint(g2.x, g2.y)
+                # waypoint dentro de algum obstáculo
                 if point_in_polygon(wp1, area_n):
                     count += 1
-
-                # Calcula se alguma conexão entre os waypoints intersecciona algum obstáculo
+                # conexão entre waypoints intersecciona algum obstáculo
                 if segment_in_polygon(wp1, wp2, area_n):
                     count += 1
+        return count
+
+    def _f_obstacles_chance_constraint(self, subject, mapa):
+        from naboo.chance_constraint import chance_constraint
+
+        risk = 0
+        for gene_decoded in subject.dna_decoded:
+            wp = CartesianPoint(gene_decoded.x, gene_decoded.y)
+            for area_n in mapa.areas_n_inf:
+                risk += chance_constraint(wp, area_n, self.gps_imprecision)
+        return risk
+
+    def _f_z_bonus(self, subject, mapa):
+        # Ray Casting: o ponto final da rota está em uma região bonificadora?
+        count = 0
+        distances = []
+
+        last = subject.dna_decoded[-1]
+        wp1 = CartesianPoint(last.x, last.y)
+
+        for area in mapa.areas_b:
+            if point_in_polygon(wp1, area):
+                count += 1
+            # distância do último ponto da rota até a zona bonificadora
+            distances.append(euclidean_distance(wp1, area[0]))
+
+        if count == 0:
+            # quanto mais longe de uma zona bonificadora, pior
+            count = -sum(distances)
 
         return count
-        # def __fitness_obstacles(self, subject, mapa):
-        #     # def __fitness_obstacles is an abstraction of either one of those two following functions
-        #     # __fitness_obstacles_RC and __fitness_obstacles_CC
 
-        #     if self.version.minor == "RC":
-        #         return self.__fitness_obstacles_RC(subject, mapa)
-
-        #     elif self.version.minor == "CC":
-        #         return self.__fitness_obstacles_CC(subject, mapa)
-
-        # def __fitness_obstacles_CC(self, subject, mapa):
-        #     uncertainty = self.gps_imprecision
-
-        #     # if debug:
-        #     #    print('(   x   ,   y   ) distance | risk(%)')
-
-        #     risks_points = []
-        #     for gene_decoded in subject.dna_decoded:
-        #         risks_areas = []
-        #         for area in mapa.areas_n_inf:
-        #             wp = CartesianPoint(gene_decoded.x, gene_decoded.y)
-
-        #             distance = _distance_wp_area(wp, area)
-        #             risk = _prob_collision(distance, uncertainty)
-
-        #             # if debug:
-        #             #    print('({0:^.1f},{1:^.1f}) {2:8.3f} | {3:}'.format(wp.x, wp.y, distance, round(risk,4)))
-
-        #             risks_areas.append(risk)
-        #         risks_points.append(sum(risks_areas))
-
-        #     # print(risks_points)
-        #     return sum(risks_points)
-
-    def __fitness_consumption(self, subject, _):
+    def _f_consumption(self, subject):
         # Prioriza rotas com menor consumo de combustível (bateria)
-        consumption = [gene.a ** 2 for gene in subject.dna]
-        return sum(consumption)
+        return sum(gene.a**2 for gene in subject.dna)
 
-    def __fitness_curves(self, subject, _):
+    def _f_curves(self, subject):
         # Prioriza rotas que evitem fazer curvas desnecessárias
-        curves = [abs(gene.e) for gene in subject.dna]
-        return (1 / subject.e_max) * sum(curves)
+        return (1 / subject.e_max) * sum(abs(gene.e) for gene in subject.dna)
 
-    def __fitness_t(self, subject, _):
+    def _f_t(self, subject):
         # Prioriza rotas com menor quantidade de waypoints
         return len(subject.dna)
 
@@ -880,15 +700,12 @@ class Genetic:
 
     def _tournament(self, population, k=2):
         parents = []
-        for i in range(2):
-
-            local_best = random.choice(population)
-            for j in range(k - 1):
-                # Seleciona k individuos
-                a = random.choice(population)
+        for _ in range(2):
+            local_best = self.rng.choice(population)
+            for _ in range(k - 1):
+                a = self.rng.choice(population)
                 if a.fitness < local_best.fitness:
                     local_best = a
-
             parents.append(local_best)
 
         # Retorna o resultado de duas batalhas

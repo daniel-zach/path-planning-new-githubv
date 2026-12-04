@@ -10,20 +10,28 @@ The present paper introduces a hybrid genetic algorithm for path planning proble
 
 ## Table of Contents <!-- omit in toc -->
 
-- [Genetic Algorithm Applied in UAV's Path Planning](#genetic-algorithm-applied-in-uavs-path-planning)
-  - [ABSTRACT](#abstract)
-  - [Publications](#publications)
-    - [Cite](#cite)
-  - [Repository Organization](#repository-organization)
-  - [Workflow](#workflow)
-  - [Dependencies](#dependencies)
-    - [Related Dependencies](#related-dependencies)
-  - [Executing the Paper](#executing-the-paper)
-    - [Building](#building)
-      - [Build Using Makefile (recommended)](#build-using-makefile-recommended)
-      - [Build Using Bash](#build-using-bash)
-    - [Running](#running)
-      - [Run Using Makefile (recommended)](#run-using-makefile-recommended)
+- [Quick start](#quick-start)
+- [Publications](#publications)
+- [Repository Organization](#repository-organization)
+- [Workflow](#workflow)
+- [Experimental protocol](#experimental-protocol)
+- [Reproduction results](#reproduction-results)
+- [Known limitations](#known-limitations)
+
+## Quick start
+
+Requires Python >= 3.10 (tested on 3.12 / 3.13 with numpy 2.x, pandas 3.x, matplotlib 3.11).
+
+```bash
+python -m venv .venv && . .venv/bin/activate
+pip install -e ".[dev]"
+pytest                                   # 49 tests, ~10 s
+naboo run --out runs/default --workers 4 # modes A, C, F, EMC x 50 maps (resumable)
+naboo report runs/default                # tables in the paper's format + figure
+```
+
+`naboo run --help` lists every option (modes, maps, executions, budget, `--time-limit 180` for the paper's wall-clock criterion).
+The Docker route still exists (`make build`), but is no longer needed. The new Dockerfile is not build-tested.
 
 ## Publications
 
@@ -73,78 +81,47 @@ To test the performance of the proposed algorithm, the HGA is run over 50 differ
 
 The codes used to produce the HGA is at the [genetic file](./src/naboo/genetic.py). The codes used to run the test and the analysis is at the [reproducible paper](./reports/Paper%20-%20Genetic%20Algorithm%20Applied%20in%20UAV's%20Path%20Planning.ipynb).
 
-## Dependencies
+## Experimental protocol
 
-For the code to work, you need to have the following:
+Defined in one file, [`src/naboo/protocol.py`](./src/naboo/protocol.py), so later phases (ES, EP, GP, MOEAs, memetic) are compared under identical conditions.
 
-- Ubuntu Operational System. (This work was done and tested on Ubuntu SO, althought there are indications that, by using Docker, you can run in other SOs, no tests were made to guarantee that.)
-- The platform [Docker](https://docs.docker.com/get-docker/) installed;
-- The image `path-planning-hga`; (check how to build it [here](#building-the-image))
+| Item | Value |
+|---|---|
+| Problem | 50 benchmark maps, 20 quadrilateral no-fly areas, origin (0,0), destination (0,-10) (the paper text says (-10,0); code and data use (0,-10)) |
+| Mission modes | A, C, F (paper Table I), all 20 areas are no-fly |
+| Emergency mode | EMC: areas listed in `bonus_regions.txt` become safe zones |
+| "Feasible" | no obstacle hit and last waypoint within 2 m of the goal (mission) / inside a safe zone (emergency) |
+| Scored object | best individual at the end of the run, 1 run per (mode, map) as in Table II |
+| Budget | **7 500 fitness evaluations** (estimate of the paper's 180 s on a Raspberry Pi, see below) |
+| Seeds | per run, `sha256(base|mode|map|exec)`; independent of process and hash seed |
 
-### Related Dependencies
+Deliberate deviations from the paper / old scripts: evaluation budget instead of wall-clock (the old code only checked the clock at restarts, so runs overshot 180 s, 229 s on average in the shipped data); one RNG per run; mission maps no longer lose the "bonus" areas; mode F uses the same budget as the others (the old helper used 10 s).
 
-Although this work was developed in such a way that it is not necessary to install specific dependencies related to the codes, the full list of requirements for the code to compile is listed [here](./src/requirements.txt) in case you want to run without using Docker. We stress that the best way to run this work is using Docker.
+**The budget is an estimate.** The shipped raw histories of the author's EMC runs hold a median of 407 (mean 1 058) individuals per run; this implementation produces about 0.08-0.11 history rows per evaluation, so 180 s corresponds to about 5-10 k evaluations. Results depend on it (next section).
 
-## Executing the Paper
+## Reproduction results
 
-First of all, clone this repository into your machine. Once the repository is cloned, there are a few ways you can execute this work.
+Percent of best individuals that are feasible (Wilson 95% CI in `results/`). Raw numbers: [`results/`](./results).
 
-The first thing you need to do, is to build the image. Check out how [here](#building).
+| Mode | Paper | 2 500 evals | **7 500 evals** | 20 000 evals | 7 500 evals, 3 seeds pooled (n=150) |
+|---|---|---|---|---|---|
+| A | 74 | 48 | **62** | 74 | 72 (64-79) |
+| C | 92 | 58 | **92** | 96 | 95 (90-97) |
+| F | 64 | 62 | **84** | 92 | 83 (76-88) |
+| EMC (emergency) | 84 | 86 | **100** | 100 | 99 (95-100) |
 
-Then you need to compile and run the system to make the Jupyter Notebook available. Check out how [here](#running).
+(Columns 2-4 use one execution per map, n=50; per-seed spread at 7 500: A 62-84, C 92-96, F 82-84, EMC 96-100.)
 
-Having all the setup ready, simply open the [Reproducible Paper](./reports/Paper%20-%20Genetic%20Algorithm%20Applied%20in%20UAV's%20Path%20Planning.ipynb) on your browser and run all cells.
+What reproduces and what does not:
 
-### Building
+- **C** (the paper's best mode) reproduces at 7 500 evaluations (92% vs 92%), and **A** is consistent with the paper's 74% at 20 000 and when pooling seeds.
+- **F and EMC do not match at the default budget**: both are *better* here (83-84% vs 64%, 99-100% vs 84%). At 2 500 evaluations F (62%) and EMC (86%) match the paper but C (58%) does not, so no single budget reproduces all rows. A plausible, **untested** explanation for F is that the original helper ran it for 10 s instead of 180 s (a smaller budget). 
+- **Failure type differs for A**: here A fails by obstacle hits (28%, 0% by distance); the paper reports 0% by obstacle and 26% by distance. In the author's own shipped EMC histories, trimmed to 180 s as the notebook does, 86% of best individuals are feasible and 10% hit an obstacle, so the paper's "no best solution hit an obstacle" is also not what its own data show.
+- Conclusions about the *ranking* C > A, F hold only partially (F ~ A here, F < A in the paper); the paper's absolute numbers should not be treated as a hard target.
 
-You can build the docker image for this work in two manners: (1) using the Makefile target or (2) running the commands by yourself.
+## Known limitations
 
-#### Build Using Makefile (recommended)
-
-This is the easiest way of building the image. This Makefile was prepared so you don't need to worry. Simply run this command on your bash terminal from the root folder of this repository:
-
-```bash
-make build
-```
-
-#### Build Using Bash
-
-If you want to, you can compile the code and build the image yourself by running this command on your bash terminal from the root folder of this repository:
-
-```bash
-sed \
-    -e 's|{NAME}|$IMAGE_NAME|g' \
-    -e 's|{VERSION}|$TAG|g' \
-    Dockerfile \
-    | docker build -t $IMAGE_NAME:$TAG $DIRECTORY_PATH
-```
-
-where:
-
-> `IMAGE_NAME`: the name given to the image built. We strongly recommend using `path-planning-hga`.
->
-> `TAG`: the tag used to generate the image, and further to run the container. _eg: `latest`_.
->
-> `DIRECTORY_PATH`: the directory where the Dockerfile of this repository is at. It needs to be the _absolute_ path. _eg: `/home/path-planning/`_.
-
-Example:
-
-```bash
-sed \
-    -e 's|{NAME}|path-planning-hga|g' \
-    -e 's|{VERSION}|latest|g' \
-Dockerfile \
-    | docker build -t path-planning-hga:latest /home/path-planning/
-```
-
-### Running
-
-#### Run Using Makefile (recommended)
-
-This is the easiest way of executing the paper. This Makefile was prepared so you don't need to worry. You do not need to build the image if using this method, this make command will build the image for you. Simply run this command on your bash terminal from the root folder of this repository:
-
-```bash
-make open-paper
-```
-
-Sometimes it is necessary to run in `sudo` mode, since the command establishes a connection between your system's network ports, and that usually requires privileges.
+- Not run: the paper's exact protocol (180 s on a Raspberry Pi 3, ~10 h of CPU for the 4 modes), nor a Docker build.
+- The notebooks' imports and the `fillna` call were updated, but the notebooks were **not re-executed** end to end.
+- `v_min` / `v_max` are accepted but not enforced by the decoding (as in the original). The `chance_constraint` mode is work in progress of the fork and has no experiments yet.
+- `reports/helper.py` is a compatibility shim; new code should use `naboo.*`.

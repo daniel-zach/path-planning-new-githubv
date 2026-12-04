@@ -1,0 +1,84 @@
+"""Command line interface: ``naboo run | report | modes``  (also ``python -m naboo``)."""
+
+import argparse
+import sys
+import time
+from pathlib import Path
+
+from naboo import protocol
+from naboo.experiment import build_specs, parse_ranges, run_batch
+from naboo.params import MODES, SCENARIO
+
+PAPER_MODES = ["A", "C", "F", "EMC"]
+
+
+def _add_run(sub):
+    p = sub.add_parser("run", help="run the GA over modes x maps x executions")
+    p.add_argument("--modes", nargs="+", default=PAPER_MODES, choices=sorted(MODES),
+                   help="parameter sets (default: the paper's A C F + emergency EMC)")
+    p.add_argument("--maps", default="0-49", help="map ids, e.g. '0-49' or '0-4,27' (default: all 50)")
+    p.add_argument("--execs", default="1", help="execution ids, e.g. '1' or '1-5' (paper: 1)")
+    p.add_argument("--evaluations", type=int, default=protocol.DEFAULT_EVALUATIONS,
+                   help="budget per run in fitness evaluations (default %(default)s); 0 = unlimited")
+    p.add_argument("--time-limit", type=float, default=None,
+                   help="wall-clock limit per run in seconds (paper: 180). Implies no evaluation "
+                        "budget unless --evaluations is also given explicitly")
+    p.add_argument("--out", default="runs/default", help="output directory (one JSON per run)")
+    p.add_argument("--workers", type=int, default=1, help="parallel processes (default 1)")
+    p.add_argument("--base-seed", default=protocol.BASE_SEED)
+    p.add_argument("--deadline", type=float, default=None,
+                   help="stop starting new runs after this many seconds; rerun to resume")
+    p.add_argument("--no-resume", action="store_true", help="recompute runs that already have a file")
+    p.add_argument("--reference-geometry", action="store_true",
+                   help="use the slow plain-python ray casting (identical results)")
+
+
+def _add_report(sub):
+    p = sub.add_parser("report", help="aggregate run files into the paper's tables")
+    p.add_argument("runs", help="directory written by 'naboo run'")
+    p.add_argument("--out", default=None, help="where to write summary.csv / table.md (default: runs dir)")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="naboo", description=__doc__)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    _add_run(sub)
+    _add_report(sub)
+    sub.add_parser("modes", help="list the parameter sets")
+    args = parser.parse_args(argv)
+
+    if args.cmd == "modes":
+        for name, p in MODES.items():
+            costs = {k: v for k, v in p.items() if k.startswith("C_") or k == "population_size"}
+            print(f"{name:4} {SCENARIO[name]:9} {costs}")
+        return 0
+
+    if args.cmd == "run":
+        evals = args.evaluations or None
+        if args.time_limit is not None and "--evaluations" not in (argv if argv is not None else sys.argv):
+            evals = None  # paper-style run: time limit only
+        specs = build_specs(
+            args.modes, parse_ranges(args.maps), parse_ranges(args.execs),
+            max_evaluations=evals, max_time_s=args.time_limit,
+            base_seed=args.base_seed, fast_geometry=not args.reference_geometry,
+        )
+        t0 = time.time()
+        done, skipped, remaining = run_batch(
+            specs, Path(args.out), workers=args.workers,
+            resume=not args.no_resume, deadline_s=args.deadline,
+        )
+        print(f"done={done} skipped(existing)={skipped} remaining={remaining} "
+              f"in {time.time() - t0:.0f}s -> {args.out}")
+        return 0
+
+    if args.cmd == "report":
+        from naboo.analysis import write_report
+
+        write_report(args.runs, args.out)
+        print((Path(args.out or args.runs) / "table.md").read_text(encoding="utf-8"))
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
