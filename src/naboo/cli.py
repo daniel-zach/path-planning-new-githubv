@@ -54,12 +54,26 @@ def _add_study(sub):
     p.add_argument("--report-only", action="store_true")
 
 
+def _add_moo(sub):
+    p = sub.add_parser("moo", help="NSGA-II (pymoo): minimise route length x collision risk")
+    p.add_argument("--maps", default="0-49")
+    p.add_argument("--execs", default="1")
+    p.add_argument("--evaluations", type=int, default=protocol.DEFAULT_EVALUATIONS)
+    p.add_argument("--pop-size", type=int, default=100)
+    p.add_argument("--sigma", type=float, default=1.0, help="position std-dev (m) of the risk model")
+    p.add_argument("--out", default="runs/moo")
+    p.add_argument("--workers", type=int, default=1)
+    p.add_argument("--no-resume", action="store_true")
+    p.add_argument("--plots", action="store_true", help="save a front + routes figure per run")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="naboo", description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
     _add_run(sub)
     _add_report(sub)
     _add_study(sub)
+    _add_moo(sub)
     sub.add_parser("modes", help="list the parameter sets")
     args = parser.parse_args(argv)
 
@@ -99,6 +113,24 @@ def main(argv=None):
             print(f"done={done} skipped={skipped} remaining={remaining}")
         table = write_study_report(out, args.name)
         print((out / f"{args.name}.md").read_text(encoding="utf-8"))
+        return 0
+
+    if args.cmd == "moo":
+        from naboo import moo
+
+        specs = [
+            moo.MooSpec(m, e, max_evaluations=args.evaluations, pop_size=args.pop_size, sigma=args.sigma)
+            for m in parse_ranges(args.maps) for e in parse_ranges(args.execs)
+        ]
+        out = Path(args.out)
+        t0 = time.time()
+        done, skipped = moo.run_batch(specs, out, workers=args.workers, resume=not args.no_resume)
+        table = moo.summarize(out)
+        table.to_csv(out / "summary.csv", index=False)
+        if args.plots:
+            moo.save_plots(out)
+        print(table.describe().loc[["mean", "std", "min", "max"]].round(2).to_string())
+        print(f"done={done} skipped(existing)={skipped} in {time.time() - t0:.0f}s -> {out}")
         return 0
 
     if args.cmd == "report":

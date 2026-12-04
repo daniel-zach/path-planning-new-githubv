@@ -142,6 +142,22 @@ Findings (budget 7 500 evaluations unless stated; "feasible" as in the protocol)
 
 Caveats: single execution for the ablation, three for the constraint study, two for the population study; conclusions about small differences need more executions. Budget fix: restart populations used to be evaluated past `max_evaluations` (up to +5 evaluations in 3 of 600 shipped runs); the budget is now exact.
 
+## Multi-objective: NSGA-II (length x risk)
+
+`src/naboo/moo.py` solves the bi-objective problem with NSGA-II from [pymoo](https://pymoo.org) (`pip install -e ".[moo]"`).
+
+- Decision vector: `Tmax` accelerations + `Tmax` angular rates + horizon `T` (same genes and dynamics as `Subject`).
+- Objectives (min): route length; chance-constraint risk (sum over waypoints and inflated areas of P(collision), Gaussian error `--sigma`, as in `naboo.chance_constraint`).
+- Constraints: zero obstacle hits (ray casting) and last waypoint within 2 m of the destination.
+- Operators: SBX (eta 15, p 0.9) + polynomial mutation (eta 20), population 100, 7 500 evaluations (protocol budget), seed from `protocol.run_seed`.
+
+```bash
+naboo moo --maps 0-49 --out runs/moo --workers 4 --plots   # ~1.3 s per map
+```
+
+Writes `runs/moo/NSGA2/map_NN_exec_K.json` (front, routes, hypervolume trace), `summary.csv` and optional PNGs.
+Hypervolume uses the fixed reference point `moo.HV_REF = (200 m, 10)`.
+
 ## Known limitations
 
 - Not run: the paper's exact protocol (180 s on a Raspberry Pi 3, ~10 h of CPU for the 4 modes), nor a Docker build.
