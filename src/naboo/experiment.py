@@ -32,6 +32,8 @@ class RunSpec:
     max_time_s: float | None = None  # paper criterion (180 s); combined with the budget if both
     base_seed: str = protocol.BASE_SEED
     fast_geometry: bool = True
+    variant: str = ""  # study variant name; "" = plain protocol run
+    overrides: tuple = ()  # ((param, value), ...) applied on top of the mode's parameters
 
     def filename(self):
         return f"map_{self.map_id:02d}_exec_{self.exec_id}.json"
@@ -55,6 +57,7 @@ def run_one(spec):
     """Execute one run and return the result dictionary (JSON serialisable)."""
     scenario = SCENARIO[spec.mode]
     params = get_parameter(spec.mode)
+    params.update(dict(spec.overrides))
     mapa = load_map(
         spec.map_id,
         scenario,
@@ -101,6 +104,8 @@ def run_one(spec):
         },
         "first_feasible": ag.first_feasible,
         "progress": ag.progress,
+        "diversity": ag.diversity_trace,
+        "immigrants_injected": ag.immigrants_injected,
         "env": {
             "naboo": __version__,
             "python": platform.python_version(),
@@ -111,7 +116,7 @@ def run_one(spec):
 
 
 def result_path(out_dir, spec):
-    return Path(out_dir) / spec.mode / spec.filename()
+    return Path(out_dir) / spec.variant / spec.mode / spec.filename()
 
 
 def _run_and_write(args):

@@ -18,6 +18,8 @@ import random
 import time
 from math import ceil, cos, sin, sqrt
 
+import numpy as np
+
 from naboo.geometry_fast import ObstacleField
 from naboo.model import CartesianPoint
 from naboo.utils import (
@@ -43,6 +45,11 @@ PLANNING_TERMS = (
 EMERGENCY_TERMS = PLANNING_TERMS + ("safe_zone",)
 
 PLANNING_MODES = ("planning", "emergency", "chance_constraint")
+CONSTRAINT_HANDLING = ("penalty", "rules")
+DIVERSITY_MODES = ("restart", "crowding", "immigrants")
+CROSSOVER_OPS = ("OX", "BLX")
+MUTATION_OPS = ("remove", "insert", "creep", "change")
+DESCRIPTOR_POINTS = 8
 
 
 def is_feasible(fitness_trace, planning_mode="planning", goal_radius=2.0):
@@ -82,11 +89,21 @@ class Subject:
         id=-1,
         rng=None,
         dna=None,
+        crossover_ops=CROSSOVER_OPS,
+        mutation_ops=MUTATION_OPS,
         **kwargs,
     ):
         # codificação - u:  dna = [Gene, ...],  Gene = (a, e)  (aceleração, variação angular)
         # decodificação - x: dna_decoded = [GeneDecoded, ...], GeneDecoded = (x, y, v, al)
         self.rng = rng if rng is not None else random.Random()
+
+        crossover_ops, mutation_ops = tuple(crossover_ops), tuple(mutation_ops)
+        if not set(crossover_ops) <= set(CROSSOVER_OPS):
+            raise ValueError(f"crossover_ops must be a subset of {CROSSOVER_OPS}")
+        if not set(mutation_ops) <= set(MUTATION_OPS):
+            raise ValueError(f"mutation_ops must be a subset of {MUTATION_OPS}")
+        self.crossover_ops = crossover_ops
+        self.mutation_ops = mutation_ops
 
         # VANT
         self.gene_decoded_0 = GeneDecoded(px0, py0, v0, al0)
@@ -109,6 +126,8 @@ class Subject:
         self.mutation_prob = mutation_prob
         self.fitness = None
         self.fitness_trace = None
+        self.violation = 0.0
+        self._descriptor = None
         self.dna = None
         self.dna_decoded = None
         self.start_time = start_time
@@ -137,6 +156,7 @@ class Subject:
             "generation": self.generation,
             "parents": self.parents,
             "fitness": self.fitness,
+            "violation": self.violation,
             "fitness_trace": self.fitness_trace,
             "birth_time": self.birth_time,
             "eval_idx": self.eval_idx,
@@ -145,9 +165,10 @@ class Subject:
 
     # ---
 
-    def set_fitness(self, fitness, fitness_trace):
+    def set_fitness(self, fitness, fitness_trace, violation=0.0):
         self.fitness = fitness
         self.fitness_trace = fitness_trace
+        self.violation = violation
 
     def set_generation(self, generation):
         self.generation = generation
@@ -173,6 +194,7 @@ class Subject:
     # ---
 
     def decode(self):
+        self._descriptor = None
         self.dna_decoded = self._decode_gene()
         self.birth_time = (
             time.time() - self.start_time if self.start_time is not None else 0.0
@@ -202,10 +224,32 @@ class Subject:
 
     # ---
 
+    def descriptor(self):
+        """Route resampled at ``DESCRIPTOR_POINTS`` equally spaced arc-length positions."""
+        if self._descriptor is None:
+            xy = np.array([(g.x, g.y) for g in self.dna_decoded])
+            seg = np.hypot(*np.diff(xy, axis=0).T)
+            arc = np.concatenate(([0.0], np.cumsum(seg)))
+            if arc[-1] <= 0:
+                self._descriptor = np.repeat(xy[:1], DESCRIPTOR_POINTS, axis=0)
+            else:
+                t = np.linspace(0.0, arc[-1], DESCRIPTOR_POINTS)
+                self._descriptor = np.column_stack(
+                    [np.interp(t, arc, xy[:, 0]), np.interp(t, arc, xy[:, 1])]
+                )
+        return self._descriptor
+
     def crossover(self, parent2, Specie, **kwargs):
-        dna = self.rng.choice([self._OX, self._BLX_Alpha])(self.dna, parent2.dna)
-        dna = self._complete(dna, self.dna, parent2.dna)
+        if self.crossover_ops:
+            op = self.rng.choice([self._crossover_ops()[n] for n in self.crossover_ops])
+            dna = op(self.dna, parent2.dna)
+            dna = self._complete(dna, self.dna, parent2.dna)
+        else:
+            dna = list(self.dna)
         return self.generate(dna, Specie, **kwargs)
+
+    def _crossover_ops(self):
+        return {"OX": self._OX, "BLX": self._BLX_Alpha}
 
     def _OX(self, dna1, dna2):
         return [self.rng.choice([g1, g2]) for g1, g2 in zip(dna1, dna2)]
@@ -252,14 +296,15 @@ class Subject:
         # Tem uma probabilidade mutation_prob de mutar o gene ou não
         if self.rng.random() < mutation_prob:
             # Seleciona aleatoriamente uma das formas de mutação
-            new_dna = self.rng.choice(
-                [
-                    self._mutation_remove,
-                    self._mutation_insert,
-                    self._mutation_creep,
-                    self._mutation_change,
-                ]
-            )(self.dna)
+            if not self.mutation_ops:
+                return False
+            ops = {
+                "remove": self._mutation_remove,
+                "insert": self._mutation_insert,
+                "creep": self._mutation_creep,
+                "change": self._mutation_change,
+            }
+            new_dna = self.rng.choice([ops[n] for n in self.mutation_ops])(self.dna)
 
             if new_dna:
                 self.dna = new_dna
@@ -337,8 +382,15 @@ class Genetic:
         rng=None,
         seed=None,
         fast_geometry=True,
+        constraint_handling="penalty",
+        diversity="restart",
+        immigrant_frac=0.2,
         **kwargs,
     ):
+        if constraint_handling not in CONSTRAINT_HANDLING:
+            raise ValueError(f"constraint_handling must be one of {CONSTRAINT_HANDLING}")
+        if diversity not in DIVERSITY_MODES:
+            raise ValueError(f"diversity must be one of {DIVERSITY_MODES}")
         if planning_mode not in PLANNING_MODES:
             raise ValueError(
                 f"planning_mode must be one of {PLANNING_MODES}, got {planning_mode!r}"
@@ -368,6 +420,14 @@ class Genetic:
         self.big_delta = big_delta
         self.planning_mode = planning_mode
         self.goal_radius = goal_radius  # m: raio de "viabilidade" usado nas métricas
+        # "penalty": obstáculos entram na soma ponderada; "rules": regras de factibilidade
+        # (viável > inviável; viáveis por custo; inviáveis por violação, desempate por custo)
+        self.constraint_handling = constraint_handling
+        # "restart": reinicia a população ao convergir; "crowding": substituição por
+        # crowding determinístico, sem reinício; "immigrants": crowding + imigrantes aleatórios
+        # no lugar dos piores quando uma rodada não gera nenhum filho aceito
+        self.diversity = diversity
+        self.immigrant_frac = immigrant_frac
 
         self.rng = rng if rng is not None else random.Random(seed)
         self.seed = seed
@@ -391,7 +451,9 @@ class Genetic:
         self.evaluations = 0
         self.progress = []  # best-so-far curve: dicts, one per improvement
         self.first_feasible = None  # dict (eval / time / fitness) of the first feasible subject
-        self._best_seen = float("inf")
+        self._best_seen = None
+        self.diversity_trace = []  # (evaluations, mean pairwise route distance) per round
+        self.immigrants_injected = 0
 
     # ------------------------------------------------------------------
     def run(self, max_exec_time=None, max_evaluations=None, verbose=False, info=False, debug=False):
@@ -410,55 +472,116 @@ class Genetic:
         self._decode(self.population)
 
         # Avaliar
-        self.fitnesses = [self._evaluate(subject) for subject in self.population]
+        self.population = self._evaluate_all(self.population)
+        self.fitnesses = [s.fitness for s in self.population]
 
         # Criar História
         self.history = [subject.to_dict() for subject in self.population]
 
         # Escolher melhor de todos
-        self.best = self.population[self.fitnesses.index(min(self.fitnesses))]
+        self.best = min(self.population, key=self._key)
+        self._record_diversity()
 
+        if self.diversity == "restart":
+            self._run_restart()
+        else:
+            self._run_continuous()
+
+        return self.best
+
+    def _breed(self):
+        parent1, parent2 = self._tournament(self.population, k=self.k_tournament)
+        child = parent1.crossover(parent2, self.Specie, **self.kwargs)
+        child.mutation()
+        self._evaluate(child)
+        self._insert(child, parent1, parent2)
+
+    def _round(self):
+        self.flag_newborn = 0
+        self.generation += 1
+        for _ in range(ceil(self.taxa_cross * self.population_size)):
+            if self.stop_criteria():
+                break
+            self._breed()
+        self._record_diversity()
+
+    def _run_restart(self):
         while not self.stop_criteria():
             self.flag_newborn = self.population_size
 
             while not self.converge() and not self.stop_criteria():
-                self.flag_newborn = 0
-                self.generation += 1
-
-                for _ in range(ceil(self.taxa_cross * self.population_size)):
-                    if self.stop_criteria():
-                        break
-
-                    # Seleção por torneio
-                    parent1, parent2 = self._tournament(self.population, k=self.k_tournament)
-
-                    # Crossover
-                    child = parent1.crossover(parent2, self.Specie, **self.kwargs)
-
-                    # Mutação
-                    child.mutation()
-
-                    # Fitness
-                    self._evaluate(child)
-
-                    # Adicionar filho na população
-                    self._insert(child, parent1, parent2)
+                self._round()
 
             if self.stop_criteria():
                 break
 
             # Convergiu: reiniciar rotas ("meteoro"), preservando o melhor de todos
-            self.population = self._genesis(self.Specie, self.population_size - 1)
-            self._decode(self.population)
-            self.fitnesses = [self._evaluate(subject) for subject in self.population]
-            self.history.extend([subject.to_dict() for subject in self.population])
+            fresh = self._genesis(self.Specie, self.population_size - 1)
+            self._decode(fresh)
+            fresh = self._evaluate_all(fresh)
+            self.population = fresh
+            self.fitnesses = [s.fitness for s in fresh]
+            self.history.extend([subject.to_dict() for subject in fresh])
 
             # Nunca matar o melhor de todos
             self.population.append(self.best)
             self.fitnesses.append(self.best.fitness)
-            self.best = self.population[self.fitnesses.index(min(self.fitnesses))]
+            self.best = min(self.population, key=self._key)
 
-        return self.best
+    def _run_continuous(self):
+        while not self.stop_criteria():
+            self._round()
+            if self.diversity == "immigrants" and self.flag_newborn == 0:
+                self._inject_immigrants()
+
+    def _inject_immigrants(self):
+        n = min(ceil(self.immigrant_frac * self.population_size), self.population_size - 1)
+        worst = sorted(self.population, key=self._key, reverse=True)
+        victims = [s for s in worst if s is not self.best][:n]
+        fresh = self._genesis(self.Specie, len(victims))
+        self._decode(fresh)
+        fresh = self._evaluate_all(fresh)
+        for victim, newcomer in zip(victims, fresh):
+            self.population[self.population.index(victim)] = newcomer
+            newcomer.set_generation(self.generation)
+            self.history.append(newcomer.to_dict())
+        self.fitnesses = [s.fitness for s in self.population]
+        self.immigrants_injected += len(fresh)
+
+    def _evaluate_all(self, subjects):
+        """Evaluate while the budget lasts; subjects left unevaluated are dropped."""
+        scored = []
+        for subject in subjects:
+            if self.stop_criteria():
+                break
+            self._evaluate(subject)
+            scored.append(subject)
+        return scored
+
+    # ---
+    # Ordering: a single key makes every comparison (tournament, replacement, best) consistent.
+
+    def _key(self, subject):
+        if self.constraint_handling == "rules":
+            return (subject.violation, subject.fitness)
+        return (subject.fitness,)
+
+    def _better(self, a, b):
+        return self._key(a) < self._key(b)
+
+    def route_distance(self, a, b):
+        return float(np.mean(np.linalg.norm(a.descriptor() - b.descriptor(), axis=1)))
+
+    def population_diversity(self):
+        d = np.stack([s.descriptor() for s in self.population])
+        if len(d) < 2:
+            return 0.0
+        diff = np.linalg.norm(d[:, None] - d[None, :], axis=3).mean(axis=2)
+        n = len(d)
+        return float(diff.sum() / (n * (n - 1)))
+
+    def _record_diversity(self):
+        self.diversity_trace.append((self.evaluations, self.population_diversity()))
 
     # ---
 
@@ -469,13 +592,15 @@ class Genetic:
         fitness = self._fitness(subject, self.mapa)
 
         elapsed = time.time() - self.start_time
-        if fitness < self._best_seen:
-            self._best_seen = fitness
+        key = self._key(subject)
+        if self._best_seen is None or key < self._best_seen:
+            self._best_seen = key
             self.progress.append(
                 {
                     "eval": self.evaluations,
                     "time": elapsed,
                     "fitness": fitness,
+                    "violation": subject.violation,
                     "fitness_trace": list(subject.fitness_trace),
                 }
             )
@@ -494,15 +619,25 @@ class Genetic:
         # Verifica se um indivíduo é digno de entrar na população e tomar o lugar de um de seus pais
         self.flag_newbest = False
 
-        if child.fitness < parent1.fitness:
-            child.set_parents(parent1, parent2)
-            self._substitute(child, parent1)
+        if self.diversity == "restart":
+            if self._better(child, parent1):
+                child.set_parents(parent1, parent2)
+                self._substitute(child, parent1)
+            elif self._better(child, parent2):
+                child.set_parents(parent2, parent1)
+                self._substitute(child, parent2)
+        else:
+            # crowding determinístico: o filho só disputa com o pai mais parecido
+            near, far = (
+                (parent1, parent2)
+                if self.route_distance(child, parent1) <= self.route_distance(child, parent2)
+                else (parent2, parent1)
+            )
+            if self._better(child, near):
+                child.set_parents(near, far)
+                self._substitute(child, near)
 
-        elif child.fitness < parent2.fitness:
-            child.set_parents(parent2, parent1)
-            self._substitute(child, parent2)
-
-        if child.fitness < self.best.fitness:
+        if self._better(child, self.best):
             self.best = child
             self.flag_newbest = True
 
@@ -573,8 +708,12 @@ class Genetic:
         return self._fitness_chance_constraint(subject, mapa)
 
     def _finish(self, subject, trace, weights):
+        violation = 0.0
+        if self.constraint_handling == "rules":
+            violation = trace[1]
+            weights = (w if i != 1 else 0 for i, w in enumerate(weights))
         fitness = sum(w * t for w, t in zip(weights, trace))
-        subject.set_fitness(fitness, list(trace))
+        subject.set_fitness(fitness, list(trace), violation)
         return fitness
 
     def _common_terms(self, subject, mapa):
@@ -704,7 +843,7 @@ class Genetic:
             local_best = self.rng.choice(population)
             for _ in range(k - 1):
                 a = self.rng.choice(population)
-                if a.fitness < local_best.fitness:
+                if self._better(a, local_best):
                     local_best = a
             parents.append(local_best)
 

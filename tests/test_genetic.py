@@ -109,3 +109,89 @@ def test_chance_constraint_mode_runs():
     ag = make("CCC", map_id=3, scenario="mission", seed=1, max_evaluations=100)
     ag.run()
     assert ag.evaluations == 100
+
+
+# --- operator flags, feasibility rules, diversity ---------------------------------------
+
+
+def test_default_flags_keep_the_original_algorithm():
+    a = make(seed=5, max_evaluations=1500)
+    b = make(seed=5, max_evaluations=1500, constraint_handling="penalty", diversity="restart",
+             crossover_ops=("OX", "BLX"), mutation_ops=("remove", "insert", "creep", "change"))
+    a.run(), b.run()
+    assert signature(a) == signature(b)
+
+
+@pytest.mark.parametrize("kw", [
+    {"crossover_ops": ("OX",)}, {"crossover_ops": ()}, {"mutation_ops": ("creep",)},
+    {"mutation_ops": ()}, {"constraint_handling": "rules"}, {"diversity": "crowding"},
+    {"diversity": "immigrants", "constraint_handling": "rules"},
+])
+def test_variants_run_and_respect_budget(kw):
+    ag = make(seed=2, max_evaluations=700, **kw)
+    ag.run()
+    assert ag.evaluations == 700
+
+
+def test_invalid_options_are_rejected():
+    with pytest.raises(ValueError):
+        make(diversity="nope")
+    with pytest.raises(ValueError):
+        make(constraint_handling="nope")
+    with pytest.raises(ValueError):
+        make(crossover_ops=("XX",), max_evaluations=10).run()
+
+
+def test_no_mutation_ops_keeps_horizon_fixed():
+    ag = make(seed=1, max_evaluations=400, mutation_ops=(), crossover_ops=("OX",))
+    ag.run()
+    assert {len(h["route"]) for h in ag.history if h["parents"]} <= set(range(2, 27))
+
+
+def test_feasibility_rules_ordering():
+    ag = make(seed=0, max_evaluations=5, constraint_handling="rules")
+    ag.run()
+    a, b = ag.population[0], ag.population[1]
+    a.violation, a.fitness, b.violation, b.fitness = 0, 9e9, 3, 1.0
+    assert ag._better(a, b) and not ag._better(b, a)
+    b.violation = 0
+    assert ag._better(b, a)
+    a.violation = b.violation = 2
+    assert ag._better(b, a)
+
+
+def test_rules_ignore_obstacle_weight_in_fitness():
+    ag = make(seed=0, max_evaluations=50, constraint_handling="rules")
+    ag.run()
+    for s in ag.population:
+        assert s.violation == s.fitness_trace[1]
+        assert s.fitness == pytest.approx(
+            ag.C_d * s.fitness_trace[0] + ag.C_con * s.fitness_trace[2] + ag.C_cur * s.fitness_trace[3]
+            + ag.C_t * s.fitness_trace[4] + ag.C_dist * s.fitness_trace[5])
+
+
+def test_rules_best_is_never_worse_than_any_seen():
+    ag = make(seed=7, max_evaluations=1500, constraint_handling="rules")
+    ag.run()
+    keys = [(p["violation"], p["fitness"]) for p in ag.progress]
+    assert keys == sorted(keys, reverse=True)
+
+
+@pytest.mark.parametrize("diversity", ["crowding", "immigrants"])
+def test_continuous_modes_never_lose_the_best(diversity):
+    ag = make(seed=3, max_evaluations=1500, diversity=diversity)
+    ag.run()
+    assert ag.best in ag.population
+    assert ag.best.fitness == min(s.fitness for s in ag.population)
+
+
+def test_immigrants_are_injected_on_stagnation():
+    ag = make(seed=1, max_evaluations=4000, diversity="immigrants")
+    ag.run()
+    assert ag.immigrants_injected > 0
+
+
+def test_diversity_trace_recorded():
+    ag = make(seed=1, max_evaluations=500)
+    ag.run()
+    assert ag.diversity_trace and all(v >= 0 for _, v in ag.diversity_trace)

@@ -39,11 +39,27 @@ def _add_report(sub):
     p.add_argument("--out", default=None, help="where to write summary.csv / table.md (default: runs dir)")
 
 
+def _add_study(sub):
+    p = sub.add_parser("study", help="paired variant studies: ablation | constraint | population")
+    p.add_argument("name", choices=["ablation", "constraint", "population"])
+    p.add_argument("--modes", nargs="+", default=["A", "F"], choices=sorted(MODES))
+    p.add_argument("--maps", default="0-49")
+    p.add_argument("--execs", default="1")
+    p.add_argument("--evaluations", type=int, default=protocol.DEFAULT_EVALUATIONS)
+    p.add_argument("--configs", nargs="+", default=["penalty+restart", "rules+immigrants"],
+                   help="population study: configurations to sweep (see naboo.study.CONFIGS)")
+    p.add_argument("--out", default=None, help="default: runs/<name>")
+    p.add_argument("--workers", type=int, default=1)
+    p.add_argument("--deadline", type=float, default=None)
+    p.add_argument("--report-only", action="store_true")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="naboo", description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
     _add_run(sub)
     _add_report(sub)
+    _add_study(sub)
     sub.add_parser("modes", help="list the parameter sets")
     args = parser.parse_args(argv)
 
@@ -69,6 +85,20 @@ def main(argv=None):
         )
         print(f"done={done} skipped(existing)={skipped} remaining={remaining} "
               f"in {time.time() - t0:.0f}s -> {args.out}")
+        return 0
+
+    if args.cmd == "study":
+        from naboo.study import run_study, study_variants, write_study_report
+
+        out = Path(args.out or f"runs/{args.name}")
+        if not args.report_only:
+            variants = study_variants(args.name, tuple(args.configs))
+            done, skipped, remaining = run_study(
+                variants, out, args.modes, parse_ranges(args.maps), parse_ranges(args.execs),
+                workers=args.workers, evaluations=args.evaluations or None, deadline_s=args.deadline)
+            print(f"done={done} skipped={skipped} remaining={remaining}")
+        table = write_study_report(out, args.name)
+        print((out / f"{args.name}.md").read_text(encoding="utf-8"))
         return 0
 
     if args.cmd == "report":

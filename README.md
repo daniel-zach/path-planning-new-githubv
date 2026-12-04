@@ -16,6 +16,7 @@ The present paper introduces a hybrid genetic algorithm for path planning proble
 - [Workflow](#workflow)
 - [Experimental protocol](#experimental-protocol)
 - [Reproduction results](#reproduction-results)
+- [GA improvements and studies](#ga-improvements-and-studies)
 - [Known limitations](#known-limitations)
 
 ## Quick start
@@ -25,7 +26,7 @@ Requires Python >= 3.10 (tested on 3.12 / 3.13 with numpy 2.x, pandas 3.x, matpl
 ```bash
 python -m venv .venv && . .venv/bin/activate
 pip install -e ".[dev]"
-pytest                                   # 49 tests, ~10 s
+pytest                                   # 66 tests, ~10 s
 naboo run --out runs/default --workers 4 # modes A, C, F, EMC x 50 maps (resumable)
 naboo report runs/default                # tables in the paper's format + figure
 ```
@@ -118,6 +119,28 @@ What reproduces and what does not:
 - **F and EMC do not match at the default budget**: both are *better* here (83-84% vs 64%, 99-100% vs 84%). At 2 500 evaluations F (62%) and EMC (86%) match the paper but C (58%) does not, so no single budget reproduces all rows. A plausible, **untested** explanation for F is that the original helper ran it for 10 s instead of 180 s (a smaller budget). 
 - **Failure type differs for A**: here A fails by obstacle hits (28%, 0% by distance); the paper reports 0% by obstacle and 26% by distance. In the author's own shipped EMC histories, trimmed to 180 s as the notebook does, 86% of best individuals are feasible and 10% hit an obstacle, so the paper's "no best solution hit an obstacle" is also not what its own data show.
 - Conclusions about the *ranking* C > A, F hold only partially (F ~ A here, F < A in the paper); the paper's absolute numbers should not be treated as a hard target.
+
+## GA improvements and studies
+
+New options of `Genetic` / `Subject` (all default to the original algorithm; the default trajectory is bit-identical to before):
+
+| Option | Values | Meaning |
+|---|---|---|
+| `crossover_ops` | subset of `("OX","BLX")`, `()` = clone parent 1 | crossover operators used |
+| `mutation_ops` | subset of `("remove","insert","creep","change")`, `()` = none | mutation operators used |
+| `constraint_handling` | `"penalty"` / `"rules"` | `rules`: obstacle hits are a constraint violation, not a weighted term. Feasible beats infeasible, feasible are ranked by cost, infeasible by violation (cost breaks ties) |
+| `diversity` | `"restart"` / `"crowding"` / `"immigrants"` | `restart`: original. `crowding`: no restart, a child only competes with the closer parent (route distance). `immigrants`: crowding + the worst `immigrant_frac` replaced by random individuals when a round yields no accepted child |
+
+`naboo study ablation|constraint|population [--modes ..] [--execs ..] [--configs ..] [--evaluations N]` runs paired variants (same seed per mode/map/execution) and writes a table with Wilson CIs, exact McNemar p-values (Holm-corrected) and diversity. Outputs in [`results/studies`](./results/studies).
+
+Findings (budget 7 500 evaluations unless stated; "feasible" as in the protocol):
+
+- **Constraint handling** (modes A/C/F/EMC, n=150 each): `rules` raises the hard obstacle-failure mode A from 72% to 93% (+21 pp, p<0.001); no significant change on C, F, EMC (C 95 -> 89 and EMC 99 -> 98 are within noise).
+- **Diversity instead of restart**: population diversity (mean route distance) roughly doubles, but feasibility alone does not improve (A: +5 pp with penalty, n.s.; EMC with immigrants + penalty -7 pp, p=0.017) and feasible paths get longer (median A 12.9 -> 20-24 m). Together with `rules` it is as good as `rules+restart` (A 95% vs 93%, F 89% vs 84%, n.s.).
+- **Larger populations at a fixed 7 500 evaluations hurt** (A, penalty+restart: P=10 73%, P=100 62%, P=200 44%): few generations fit in the budget. With 30 000 evaluations (mode A, n=50, single seed) large populations stop hurting and `rules+crowding` reaches 96-100% for every P; `penalty+restart` goes 78% (P=10) -> 88-90% (P=100/200).
+- **Operator ablation** (modes A/F, n=50 per variant, one seed; most differences are *not* significant after Holm): removing mutation `insert` (F 84 -> 46%, p<0.001) or running with no mutation (F 84 -> 60%) or only `remove` (F 28%) clearly hurts; `insert` is the essential operator, and `remove` the least useful (dropping it: A 62 -> 80%, F 84 -> 92%, n.s.). Crossover matters little here (OX only / BLX only / none: within +-6 pp).
+
+Caveats: single execution for the ablation, three for the constraint study, two for the population study; conclusions about small differences need more executions. Budget fix: restart populations used to be evaluated past `max_evaluations` (up to +5 evaluations in 3 of 600 shipped runs); the budget is now exact.
 
 ## Known limitations
 

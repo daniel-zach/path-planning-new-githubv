@@ -15,12 +15,15 @@ LABELS_EMERGENCY = ("feasible", "infeasible_zone", "infeasible_obstacle")
 def load_results(runs_dir):
     """DataFrame with one row per ``<runs_dir>/<mode>/map_NN_exec_K.json``."""
     rows = []
-    for path in sorted(Path(runs_dir).glob("*/map_*_exec_*.json")):
+    for path in sorted(Path(runs_dir).rglob("map_*_exec_*.json")):
         with open(path, "r", encoding="utf-8") as f:
             r = json.load(f)
         ff = r.get("first_feasible") or {}
+        trace = r["best"]["fitness_trace"]
+        div = r.get("diversity") or []
         rows.append(
             {
+                "variant": r["spec"].get("variant") or "baseline",
                 "mode": r["spec"]["mode"],
                 "map_id": r["spec"]["map_id"],
                 "exec_id": r["spec"]["exec_id"],
@@ -29,6 +32,10 @@ def load_results(runs_dir):
                 "feasible": bool(r["feasible"]),
                 "fitness": r["best"]["fitness"],
                 "n_waypoints": r["best"]["n_waypoints"],
+                "path_length": trace[5],
+                "obstacles": trace[1],
+                "diversity_mean": sum(v for _, v in div) / len(div) if div else None,
+                "diversity_final": div[-1][1] if div else None,
                 "evaluations": r["evaluations"],
                 "wall_time_s": r["wall_time_s"],
                 "first_feasible_eval": ff.get("eval"),
